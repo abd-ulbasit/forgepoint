@@ -67,9 +67,9 @@ const DefaultAnthropicBaseURL = "https://api.anthropic.com"
 // breaking changes behind this header, so a fixed value keeps the wire shape stable.
 const anthropicVersion = "2023-06-01"
 
-// defaultAnthropicMaxTokens is sent when the request doesn't set MaxTokens. The
-// Anthropic Messages API REQUIRES max_tokens (unlike OpenAI, where it's optional), so
-// we must always send one — this is a sane cap that a request can raise.
+// defaultAnthropicMaxTokens is sent when the request doesn't set MaxTokens. The domain
+// always sets one, so this only covers a caller that uses the adapter directly: the
+// Anthropic Messages API REQUIRES max_tokens, unlike OpenAI, where it's optional.
 const defaultAnthropicMaxTokens = 1024
 
 // AnthropicProvider streams completions from the Anthropic Messages API.
@@ -292,7 +292,9 @@ func (p *AnthropicProvider) streamBody(ctx context.Context, resp *http.Response,
 				select {
 				case <-ctx.Done():
 					return
-				case out <- domain.Delta{Text: ev.Delta.Text}:
+				case out <- domain.Delta{Text: ev.Delta.Text, Usage: domain.TokenUsage{PromptTokens: usage.PromptTokens}}:
+					// The prompt count is already known here. Passing it on lets the gateway
+					// charge the real number when the stream never reaches its end.
 				}
 			}
 		case "message_delta":

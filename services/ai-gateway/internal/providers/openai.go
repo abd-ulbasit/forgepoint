@@ -135,7 +135,10 @@ type openAIChatRequest struct {
 	Stream        bool              `json:"stream"`
 	StreamOptions *openAIStreamOpts `json:"stream_options,omitempty"`
 	Temperature   *float32          `json:"temperature,omitempty"`
-	MaxTokens     *int32            `json:"max_tokens,omitempty"`
+
+	// The output limit. Exactly one of the two is sent, see buildRequest.
+	MaxCompletionTokens *int32 `json:"max_completion_tokens,omitempty"`
+	MaxTokens           *int32 `json:"max_tokens,omitempty"`
 }
 
 type openAIChatMsg struct {
@@ -229,9 +232,17 @@ func (p *OpenAIProvider) buildRequest(req domain.ChatRequest) openAIChatRequest 
 		t := req.Temperature
 		out.Temperature = &t
 	}
+	// OpenAI deprecated max_tokens and its reasoning models reject it, so the public API
+	// gets max_completion_tokens, which also counts the hidden reasoning tokens that are
+	// billed as output. Behind an overridden base URL (a proxy, a compatible server) the
+	// older name stays: some of those servers do not know the new one.
 	if req.MaxTokens > 0 {
 		mt := req.MaxTokens
-		out.MaxTokens = &mt
+		if p.baseURL == DefaultOpenAIBaseURL {
+			out.MaxCompletionTokens = &mt
+		} else {
+			out.MaxTokens = &mt
+		}
 	}
 	return out
 }

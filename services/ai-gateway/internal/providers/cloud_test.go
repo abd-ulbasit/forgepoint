@@ -10,8 +10,10 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/abd-ulbasit/forgepoint/services/ai-gateway/internal/domain"
@@ -241,4 +243,56 @@ func drainProvider(t *testing.T, p domain.Provider) (string, domain.TokenUsage, 
 		t.Fatal("stream ended without a terminal Done frame")
 	}
 	return text, usage, finish
+}
+
+// --- OUTPUT LIMIT -----------------------------------------------------------
+
+// The limit the budget reserved must reach every backend under the name it obeys.
+func TestProviders_SendTheOutputLimit(t *testing.T) {
+	t.Parallel()
+	req := domain.ChatRequest{MaxTokens: 77, Messages: []domain.Message{{Role: domain.RoleUser, Content: "hi"}}}
+	for _, tc := range []struct {
+		name string
+		body any
+		want string
+	}{
+		{"ollama", NewOllamaProvider("").buildRequest(req).Options, `{"num_predict":77}`},
+		{"anthropic", NewAnthropicProvider("k").buildRequest(req), `"max_tokens":77`},
+		{"openai", NewOpenAIProvider("k").buildRequest(req), `"max_completion_tokens":77`},
+		{"openai-compatible server", NewOpenAIProvider("k", WithOpenAIBaseURL("http://proxy")).buildRequest(req), `"max_tokens":77`},
+	} {
+		body, err := json.Marshal(tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), tc.want) {
+			t.Errorf("%s: request %s does not contain %s", tc.name, body, tc.want)
+		}
+		if n := strings.Count(string(body), `":77`); n != 1 {
+			t.Errorf("%s: the limit is sent %d times, want once: %s", tc.name, n, body)
+		}
+	}
+}
+
+// Anthropic sends the prompt count first. It must reach the gateway with the text, so
+// that an answer cut short is charged for the real prompt.
+func TestAnthropicProvider_PromptCountArrivesBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":31}}}
+
+data: {"type":"content_block_delta","delta":{"text":"one"}}
+
+data: {broken
+`))
+	}))
+	defer srv.Close()
+	p := NewAnthropicProvider("k", WithAnthropicBaseURL(srv.URL))
+	var got []domain.Delta
+	for d := range mustChat(t, p, domain.ChatRequest{Messages: []domain.Message{{Content: "hi"}}}) {
+		got = append(got, d)
+	}
+	if len(got) != 1 || got[0].Done || got[0].Usage.PromptTokens != 31 {
+		t.Fatalf("deltas = %+v, want one piece that carries 31 prompt tokens", got)
+	}
 }

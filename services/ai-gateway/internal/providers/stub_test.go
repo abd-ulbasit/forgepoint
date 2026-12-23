@@ -117,3 +117,12 @@ func mustChat(t *testing.T, p domain.Provider, req domain.ChatRequest) <-chan do
 	}
 	return ch
 }
+
+func TestStub_RespectsMaxTokens(t *testing.T) {
+	t.Parallel()
+	stub := NewStubProvider(WithAnswer("a b c d e"))
+	text, usage, finish, _ := drain(t, mustChat(t, stub, domain.ChatRequest{MaxTokens: 2}))
+	if text != "a b" || usage.CompletionTokens != 2 || finish != domain.FinishReasonLength {
+		t.Fatalf("got %q, %d tokens, finish %v; want \"a b\", 2, Length", text, usage.CompletionTokens, finish)
+	}
+}

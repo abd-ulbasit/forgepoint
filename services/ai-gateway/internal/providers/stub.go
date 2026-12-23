@@ -106,6 +106,12 @@ func (s *StubProvider) Chat(ctx context.Context, req domain.ChatRequest) (<-chan
 
 	promptTokens := promptTokenCount(req.Messages)
 	words := strings.Fields(s.answer)
+	finish := domain.FinishReasonStop
+	// One word is one token here, so the output limit is a number of words.
+	if limit := int(req.MaxTokens); limit > 0 && limit < len(words) {
+		words = words[:limit]
+		finish = domain.FinishReasonLength
+	}
 	completionTokens := int32(len(words))
 
 	out := make(chan domain.Delta)
@@ -140,7 +146,7 @@ func (s *StubProvider) Chat(ctx context.Context, req domain.ChatRequest) (<-chan
 		select {
 		case <-ctx.Done():
 			return
-		case out <- domain.Delta{Done: true, Usage: usage, FinishReason: domain.FinishReasonStop}:
+		case out <- domain.Delta{Done: true, Usage: usage, FinishReason: finish}:
 		}
 	}()
 
