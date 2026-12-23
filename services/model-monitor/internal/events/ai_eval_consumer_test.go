@@ -202,6 +202,23 @@ func TestAIEvalConsumer_MissingModelOrRequestIDDropped(t *testing.T) {
 	}
 }
 
+func TestAIEvalConsumer_PartialAnswerIsNotJudged(t *testing.T) {
+	t.Parallel()
+	svc := &fakeQualityService{}
+	resolver := newFakeResolver()
+	resolver.set("chatbot", MonitorBinding{MonitorID: "mon-1", OwnerTeam: "team-a"})
+	sampler := &togglableSampler{sample: true}
+	c := newConsumer(svc, resolver, sampler)
+
+	env := envFor("e1", aiCompletionServed{RequestID: "r1", Team: "team-a", Model: "chatbot", Partial: true})
+	if err := c.handle(context.Background(), env); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if svc.callCount() != 0 || sampler.calls != 0 {
+		t.Fatalf("judge calls = %d, sampler calls = %d, want 0 and 0", svc.callCount(), sampler.calls)
+	}
+}
+
 func TestAIEvalConsumer_NoResponseTextStillEvaluates(t *testing.T) {
 	t.Parallel()
 	// The gateway ran with EvalIncludeText off → no response text. The consumer still

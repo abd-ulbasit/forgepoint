@@ -78,6 +78,12 @@ import (
 // the inference consumer's job on fp.inference.completed); the AI event is a pure
 // token-cost fact.
 //
+// ANSWERS CUT SHORT: when the client leaves or the provider dies in the middle of an
+// answer, the gateway still sends one event for it, with "partial": true. Its tokens are
+// the prompt plus what was delivered, and they are metered like any others. They are
+// estimates where the provider gave no count, so the ledger is exact about what the
+// gateway reported, not always about what the provider counted.
+//
 // ----------------------------------------------------------------------------
 // TEAM ATTRIBUTION — why NO TeamResolver here (the key difference)
 // ----------------------------------------------------------------------------
