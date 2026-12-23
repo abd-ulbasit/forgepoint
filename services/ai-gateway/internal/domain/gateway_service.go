@@ -383,6 +383,13 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 	)
 
 	for _, p := range candidates {
+		// The client is gone (or out of time): start nothing more for it. A provider that
+		// has its answer ready could still get a first piece out against the dead context,
+		// and the team would pay for an answer that nobody was there to read.
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		breaker := s.breakers.Get(p.Kind())
 		// SKIP a provider whose circuit is OPEN — this skip IS the failover. Allow()
 		// also realizes the OPEN→HALF_OPEN edge and reserves a probe slot when due.
