@@ -7,9 +7,10 @@
 //
 // The inference gateway rate-limits REQUESTS per api-key (a fast throughput shaper).
 // The AI gateway budgets TOKENS per TEAM over a rolling window (a cost cap). The
-// unit of spend is the LLM token, which is UNKNOWN until a completion finishes, so
-// the budget is two-phase (Check pre-flight, Deduct post-serve) — see the
-// domain.BudgetStore port doc for why a single atomic reserve is impossible here.
+// unit of spend is the LLM token, whose exact number is unknown until a completion
+// finishes but whose maximum is known before it starts. So the budget is spent in two
+// steps: Reserve holds the maximum before the provider is called, Settle gives back what
+// was not used. See the domain.BudgetStore port doc for the rules and the bounds.
 //
 // This is the SAME Redis token-bucket family the inference gateway uses (atomic Lua,
 // lazy refill, server-clock, self-evicting TTL), re-denominated from "request
@@ -26,91 +27,137 @@
 //	─────────────────────────────────────────────────────────────────────────
 //	fp:ai:budget:<team>       HASH  tokens (float)      remaining tokens in window
 //	                                ts     (float, ms)   last refill timestamp
+//	fp:ai:budget-hold:<id>    STR   tokens (int)        what one request has reserved
 //
-// One hash per team. `tokens` is REMAINING budget; it refills toward `budget` at
-// budget/windowSeconds tokens/sec (a rolling refill that approximates a per-window
-// cap without a hard window reset, so a team isn't fully blocked the instant before
-// a window boundary then flooded the instant after — the fixed-window 2x-burst
-// problem). A Deduct subtracts the used tokens; a Check (with a 0-cost peek) just
-// refills-and-reads without consuming.
+// One hash per team. `tokens` is what is left after spending AND after the holds of
+// requests in flight; it refills toward `budget` at budget/windowSeconds tokens/sec (a
+// rolling refill that approximates a per-window cap without a hard window reset, so a
+// team isn't fully blocked the instant before a window boundary then flooded the instant
+// after: the fixed-window 2x-burst problem).
+//
+// WHY EACH HOLD HAS ITS OWN KEY: Settle must work exactly once. go-redis repeats a
+// command whose reply timed out, although the script may have run, and giving the same
+// tokens back twice would create budget out of nothing. Settle deletes the hold key in
+// the same script that returns the tokens, so a repeated call finds no hold and changes
+// nothing. A repeated Reserve finds its own hold and returns the same answer.
+//
+// A CRASHED GATEWAY leaves its hold key and the lowered balance behind. No cleanup job
+// is needed: the hash refills to `budget` within one window whatever happened to it, and
+// the hold key expires. Reclaiming the hold as well would return the tokens twice.
+//
+// The scripts touch two keys that do not share a hash slot. That is fine for the single
+// Redis this service connects to; Redis Cluster would need a hash tag in both keys.
 package budget
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/abd-ulbasit/forgepoint/services/ai-gateway/internal/domain"
 )
 
-// budgetScript is the atomic refill-and-spend step. It is the token bucket re-shaped
-// for a LARGE bucket (a team's whole window budget) where each "spend" is N tokens
-// (the completion's usage), not 1.
+// refillLua opens every script: it loads the team's bucket, refills it on the Redis
+// server clock, and leaves the balance in `tokens`. save() writes it back.
 //
-// ARGS:
-//
-//	KEYS[1]            the budget hash key (fp:ai:budget:<team>)
-//	ARGV[1] rate       tokens refilled per second (budget / windowSeconds)
-//	ARGV[2] budget     bucket capacity (the team's window token budget)
-//	ARGV[3] spend      tokens to consume THIS call (0 for a pre-flight Check)
-//	ARGV[4] ttl_ms     key TTL to evict idle teams
-//
-// RETURNS: {allowed, remaining} — allowed=1 if (after refill) tokens >= spend (and
-// for spend>0 the tokens were consumed); remaining is the post-op token balance.
-//
-// A spend of 0 (Check) NEVER consumes: it returns allowed=1 only if remaining >= 1
-// (the team has at least some budget left), which is the "not already exhausted"
-// pre-flight semantics the domain wants (we can't know the real cost yet).
-const budgetScript = `
-local data    = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+//	KEYS[1]        the budget hash key (fp:ai:budget:<team>)
+//	ARGV[1] rate   tokens refilled per second (budget / windowSeconds)
+//	ARGV[2] budget bucket capacity (the team's window token budget)
+//	ARGV[3] ttl_ms key TTL to evict idle teams (longer than a full refill)
+const refillLua = `
 local rate    = tonumber(ARGV[1])
 local budget  = tonumber(ARGV[2])
-local spend   = tonumber(ARGV[3])
-local ttl_ms  = tonumber(ARGV[4])
+local ttl_ms  = tonumber(ARGV[3])
 
+local data    = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
 local t       = redis.call('TIME')
 local now_ms  = (tonumber(t[1]) * 1000) + (tonumber(t[2]) / 1000)
-
-local tokens = tonumber(data[1])
-local ts     = tonumber(data[2])
+local tokens  = tonumber(data[1])
+local ts      = tonumber(data[2])
 if tokens == nil then
   tokens = budget   -- first sighting: full budget for the window.
   ts     = now_ms
 end
-
--- Lazy refill toward the budget cap (rolling window).
 local elapsed = now_ms - ts
 if elapsed < 0 then elapsed = 0 end
 tokens = math.min(budget, tokens + (rate * (elapsed / 1000.0)))
 
-local allowed = 0
-if spend <= 0 then
-  -- Pre-flight Check: allowed iff the team is not already exhausted.
-  if tokens >= 1.0 then allowed = 1 end
-else
-  -- Deduct: consume spend tokens (allowed iff enough remain). We always SUBTRACT
-  -- the used tokens even if it drives the balance to/below zero on the boundary
-  -- request, so an over-budget overshoot is recorded (the soft-cap allows one
-  -- in-flight request's overshoot; the next Check then rejects).
-  tokens = tokens - spend
-  if tokens >= 0 then allowed = 1 end
+local function save()
+  redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now_ms)
+  redis.call('PEXPIRE', KEYS[1], ttl_ms)
 end
-
-redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now_ms)
-redis.call('PEXPIRE', KEYS[1], ttl_ms)
-return {allowed, math.floor(tokens)}
 `
+
+// peekScript only refills and reads. Returns the balance, rounded down.
+const peekScript = refillLua + `
+save()
+return math.floor(tokens)
+`
+
+// reserveScript holds prompt + output tokens, with the output lowered to what is left.
+//
+//	KEYS[2]            the hold key of this request
+//	ARGV[4] prompt     tokens the prompt may take
+//	ARGV[5] max_output most tokens the answer may take
+//
+// Returns the granted output, or 0 when not even one output token fits (nothing held).
+const reserveScript = refillLua + `
+local prompt = tonumber(ARGV[4])
+local held   = tonumber(redis.call('GET', KEYS[2]))
+if held then return held - prompt end   -- a repeat of a call that already worked.
+
+local output = math.min(tonumber(ARGV[5]), math.floor(tokens) - prompt)
+if output < 1 then
+  save()
+  return 0
+end
+tokens = tokens - (prompt + output)
+save()
+redis.call('SET', KEYS[2], prompt + output, 'PX', ttl_ms)
+return output
+`
+
+// settleScript replaces a hold by the tokens really used.
+//
+//	KEYS[2]      the hold key; absent for a request that was served without a hold
+//	ARGV[4] used tokens really used (0 = release)
+//
+// Returns 1, or 0 when the hold is gone: settled before, or older than a full refill.
+// The balance may go below zero when more was used than held; it refills from there.
+const settleScript = refillLua + `
+local held = 0
+if KEYS[2] then
+  held = tonumber(redis.call('GET', KEYS[2]))
+  if not held then return 0 end
+  redis.call('DEL', KEYS[2])
+end
+tokens = math.min(budget, tokens + held - tonumber(ARGV[4]))
+save()
+return 1
+`
+
+var (
+	peek    = goredis.NewScript(peekScript)
+	reserve = goredis.NewScript(reserveScript)
+	settle  = goredis.NewScript(settleScript)
+)
 
 // RedisBudget is the Redis token-budget implementation of domain.BudgetStore.
 type RedisBudget struct {
-	rdb    *goredis.Client
-	script *goredis.Script
+	rdb *goredis.Client
 
 	budget     int64   // per-team window token budget (capacity).
 	ratePerSec float64 // refill rate = budget / windowSeconds.
 	ttl        time.Duration
-	prefix     string
 }
+
+const (
+	teamPrefix = "fp:ai:budget:"
+	holdPrefix = "fp:ai:budget-hold:"
+)
 
 // Config tunes the budget. WindowSeconds is the rolling window over which a team may
 // spend Budget tokens; the refill rate is derived so the bucket fully refills in one
@@ -123,9 +170,9 @@ type Config struct {
 	WindowSeconds int64
 }
 
-// NewRedisBudget builds the adapter. A zero Budget means UNLIMITED — Check always
-// allows, Deduct is a no-op-ish record, and Usage reports budget 0 (the proto's
-// "0 = unlimited" convention).
+// NewRedisBudget builds the adapter. A zero Budget means UNLIMITED: Reserve always
+// allows, Settle does nothing, and Usage reports budget 0 (the proto's "0 = unlimited"
+// convention).
 func NewRedisBudget(rdb *goredis.Client, cfg Config) *RedisBudget {
 	if cfg.WindowSeconds <= 0 {
 		cfg.WindowSeconds = 3600
@@ -139,83 +186,69 @@ func NewRedisBudget(rdb *goredis.Client, cfg Config) *RedisBudget {
 	ttl := time.Duration(cfg.WindowSeconds)*time.Second + time.Minute
 	return &RedisBudget{
 		rdb:        rdb,
-		script:     goredis.NewScript(budgetScript),
 		budget:     cfg.Budget,
 		ratePerSec: rate,
 		ttl:        ttl,
-		prefix:     "fp:ai:budget:",
 	}
 }
 
-// Compile-time interface assertion against the domain port shape.
-var _ interface {
-	Check(ctx context.Context, team string) (bool, int64, error)
-	Deduct(ctx context.Context, team string, tokens int64) (int64, error)
-	Usage(ctx context.Context, team string) (int64, int64, error)
-} = (*RedisBudget)(nil)
+// Compile-time proof we satisfy the port.
+var _ domain.BudgetStore = (*RedisBudget)(nil)
 
-// Check refills-and-peeks (spend=0): allowed iff the team is not already exhausted.
-// An UNLIMITED budget (0) always allows with remaining 0 (meaningless for unlimited).
-func (b *RedisBudget) Check(ctx context.Context, team string) (bool, int64, error) {
+// Reserve holds prompt + maxOutput tokens, or less output when less is left. An
+// UNLIMITED budget holds nothing and grants the full maxOutput.
+func (b *RedisBudget) Reserve(ctx context.Context, team string, prompt, maxOutput int64) (domain.Reservation, bool, error) {
+	r := domain.Reservation{Team: team, MaxOutput: maxOutput}
 	if b.budget <= 0 {
-		return true, 0, nil // unlimited
+		return r, true, nil
 	}
-	allowed, remaining, err := b.run(ctx, team, 0)
+	id := rand.Text()
+	granted, err := b.run(ctx, reserve, []string{teamPrefix + team, holdPrefix + id}, prompt, maxOutput)
 	if err != nil {
-		return false, 0, err
+		return domain.Reservation{}, false, err
 	}
-	return allowed, remaining, nil
+	if granted < 1 {
+		return domain.Reservation{}, false, nil
+	}
+	r.ID, r.MaxOutput = id, granted
+	return r, true, nil
 }
 
-// Deduct subtracts tokens used by a completion (spend>0). Returns the new remaining.
-// An UNLIMITED budget records nothing and returns 0 (cost is metered via events, not
-// the budget bucket, when there is no cap).
-func (b *RedisBudget) Deduct(ctx context.Context, team string, tokens int64) (int64, error) {
-	if b.budget <= 0 || tokens <= 0 {
-		return 0, nil
+// Settle replaces the hold by the tokens really used. Without a hold (the store was down
+// when the request started) it charges `used` in full.
+func (b *RedisBudget) Settle(ctx context.Context, r domain.Reservation, used int64) error {
+	if b.budget <= 0 || (r.ID == "" && used <= 0) {
+		return nil
 	}
-	_, remaining, err := b.run(ctx, team, tokens)
-	if err != nil {
-		return 0, err
+	keys := []string{teamPrefix + r.Team}
+	if r.ID != "" {
+		keys = append(keys, holdPrefix+r.ID)
 	}
-	return remaining, nil
+	_, err := b.run(ctx, settle, keys, max(used, 0))
+	return err
 }
 
-// Usage returns (consumed, budget). consumed = budget - remaining (clamped >= 0). It
-// refills-and-peeks (spend=0) to get the current remaining without consuming.
+// Usage returns (consumed, budget). consumed = budget - remaining (clamped >= 0), so it
+// includes what requests in flight have reserved. It refills and reads, nothing more.
 func (b *RedisBudget) Usage(ctx context.Context, team string) (int64, int64, error) {
 	if b.budget <= 0 {
 		return 0, 0, nil // unlimited: 0 budget per the proto convention, 0 consumed reported.
 	}
-	_, remaining, err := b.run(ctx, team, 0)
+	remaining, err := b.run(ctx, peek, []string{teamPrefix + team})
 	if err != nil {
 		return 0, 0, err
 	}
-	consumed := b.budget - remaining
-	if consumed < 0 {
-		consumed = 0
-	}
-	return consumed, b.budget, nil
+	return max(b.budget-remaining, 0), b.budget, nil
 }
 
-// run executes the Lua script for team with the given spend and returns
-// (allowed, remaining). The team key is namespaced + team-scoped; team comes from
-// the verified claims (never a request field), so there is no injection surface, but
-// the fixed prefix still bounds the keyspace a principal can address.
-func (b *RedisBudget) run(ctx context.Context, team string, spend int64) (bool, int64, error) {
-	key := b.prefix + team
-	res, err := b.script.Run(ctx, b.rdb,
-		[]string{key},
-		b.ratePerSec,
-		b.budget,
-		spend,
-		b.ttl.Milliseconds(),
-	).Int64Slice()
+// run executes one of the scripts on the team's bucket (keys[0]). The team comes from
+// the verified claims (never a request field), so there is no injection surface, but the
+// fixed prefix still bounds the keyspace a principal can address.
+func (b *RedisBudget) run(ctx context.Context, script *goredis.Script, keys []string, args ...any) (int64, error) {
+	argv := append([]any{b.ratePerSec, b.budget, b.ttl.Milliseconds()}, args...)
+	n, err := script.Run(ctx, b.rdb, keys, argv...).Int64()
 	if err != nil {
-		return false, 0, fmt.Errorf("budget: script for team %q: %w", team, err)
+		return 0, fmt.Errorf("budget: script on %q: %w", keys[0], err)
 	}
-	if len(res) != 2 {
-		return false, 0, fmt.Errorf("budget: unexpected script result length %d for team %q", len(res), team)
-	}
-	return res[0] == 1, res[1], nil
+	return n, nil
 }

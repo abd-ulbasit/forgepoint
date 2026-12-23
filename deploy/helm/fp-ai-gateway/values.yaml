@@ -111,9 +111,15 @@ config:
   # ----- PER-TEAM TOKEN BUDGET knobs (the token-denominated rate limiter) -----
   # teamTokenBudget: tokens a team may spend per rolling window (0 = unlimited).
   # budgetWindowSeconds: the rolling window length the budget refills over.
+  # defaultMaxTokens: the output limit of a request that sets no max_tokens. Before the
+  #   provider is called the gateway reserves the prompt plus this limit, and afterwards
+  #   gives back what was not used. A limit larger than what is left of the budget is
+  #   lowered to what is left, so keep it well below teamTokenBudget: one request can
+  #   hold that much while it runs.
   # Conservative defaults; production tunes per plan. Enforced via Redis (atomic Lua).
   teamTokenBudget: 1000000
   budgetWindowSeconds: 3600
+  defaultMaxTokens: 1024
 
   # ----- CIRCUIT BREAKER knobs (FP_CIRCUIT_*) -----
   # Per-PROVIDER breaker tuning that drives failover: consecutive provider failures

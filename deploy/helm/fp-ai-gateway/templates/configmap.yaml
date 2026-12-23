@@ -44,6 +44,8 @@ data:
   # strconv.ParseInt (pkg/config) rejects at boot. Coerce to int64 first, then format.
   FP_TEAM_TOKEN_BUDGET: {{ printf "%d" (int64 .Values.config.teamTokenBudget) | quote }}
   FP_BUDGET_WINDOW_SECONDS: {{ printf "%d" (int64 .Values.config.budgetWindowSeconds) | quote }}
+  # Output limit of a request that sets no max_tokens; what the budget reserves for it.
+  FP_DEFAULT_MAX_TOKENS: {{ printf "%d" (int64 .Values.config.defaultMaxTokens) | quote }}
   # Circuit breaker — consecutive provider failures to trip OPEN + OPEN cooldown.
   FP_CIRCUIT_FAILURE_THRESHOLD: {{ .Values.config.circuitFailureThreshold | quote }}
   FP_CIRCUIT_RESET_SECONDS: {{ .Values.config.circuitResetSeconds | quote }}
@@ -58,7 +60,7 @@ data:
   FP_AI_ALLOWED_PROVIDERS: {{ .Values.config.allowedProviders | quote }}
   # ----- L2 SEMANTIC CACHE (first-class config; was extraEnv) -----
   # Embed the prompt -> per-team cosine lookup -> on a HIT replay the cached response,
-  # SKIPPING the LLM call + token deduction. Embeddings come from FP_OLLAMA_URL. The
+  # SKIPPING the LLM call and its token charge. Embeddings come from FP_OLLAMA_URL. The
   # cache is fail-open (an embedder error just serves uncached). similarityThreshold is
   # the min cosine for a hit; maxEntriesPerTeam bounds the per-team store.
   FP_AI_CACHE_ENABLED: {{ .Values.config.cache.enabled | quote }}

@@ -108,6 +108,10 @@ type AIConfig struct {
 	TeamTokenBudget int64 `env:"TEAM_TOKEN_BUDGET" default:"1000000"`
 	// BudgetWindowSeconds is the rolling window the budget refills over. Default 1h.
 	BudgetWindowSeconds int64 `env:"BUDGET_WINDOW_SECONDS" default:"3600"`
+	// DefaultMaxTokens is the output limit of a request that sets no max_tokens. The
+	// budget reserves the prompt plus this limit before the provider is called, and the
+	// provider receives it as its own limit. A request may ask for more or less.
+	DefaultMaxTokens int32 `env:"DEFAULT_MAX_TOKENS" default:"1024"`
 
 	// CircuitFailureThreshold / CircuitResetSeconds tune the per-PROVIDER breaker that
 	// drives failover. These are the CIRCUIT BREAKER knobs.
@@ -195,6 +199,7 @@ func main() {
 		slog.String("environment", cfg.Environment),
 		slog.String("ollama_url", cfg.OllamaURL),
 		slog.Int64("team_token_budget", cfg.TeamTokenBudget),
+		slog.Int("default_max_tokens", int(cfg.DefaultMaxTokens)),
 		slog.Int("circuit_failure_threshold", cfg.CircuitFailureThreshold),
 	)
 
@@ -310,7 +315,7 @@ func main() {
 
 	// USAGE ACCUMULATOR (the GetUsage breakdown fix): a Redis-backed per-team
 	// prompt/completion counter, ALWAYS wired (over the same Redis client as the
-	// budget). The budget bucket only ever saw the TOTAL via Deduct, which zeroed the
+	// budget). The budget bucket only ever sees the TOTAL, which zeroed the
 	// breakdown; this accumulator records the SPLIT so GetUsage reports a real
 	// prompt/completion breakdown.
 	usageStore := usage.NewRedisUsage(rdb, usage.Config{})
@@ -355,17 +360,18 @@ func main() {
 	}
 
 	svc := domain.NewGatewayService(domain.ServiceDeps{
-		Providers:       registry,
-		Breakers:        breakers,
-		Budget:          budgetStore,
-		Usage:           usageStore,
-		Embedder:        embedder,
-		Cache:           semanticCache,
-		CacheThreshold:  cfg.CacheSimilarityThreshold,
-		AllowList:       allowList,
-		Publisher:       publisher,
-		EvalIncludeText: cfg.EvalIncludeText,
-		Now:             time.Now,
+		Providers:        registry,
+		Breakers:         breakers,
+		Budget:           budgetStore,
+		DefaultMaxTokens: cfg.DefaultMaxTokens,
+		Usage:            usageStore,
+		Embedder:         embedder,
+		Cache:            semanticCache,
+		CacheThreshold:   cfg.CacheSimilarityThreshold,
+		AllowList:        allowList,
+		Publisher:        publisher,
+		EvalIncludeText:  cfg.EvalIncludeText,
+		Now:              time.Now,
 	})
 	logger.Info("ai-gateway domain service constructed (ollama + optional cloud + stub, failover order)")
 

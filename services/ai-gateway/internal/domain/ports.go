@@ -5,7 +5,7 @@
 // ============================================================================
 //
 // The domain consumes three outbound capabilities — calling a model backend
-// (Provider), checking/deducting a team's token budget (BudgetStore), and
+// (Provider), reserving/settling a team's token budget (BudgetStore), and
 // emitting cost/warm events (EventPublisher). In Hexagonal Architecture the
 // CONSUMER owns the port; the adapter (the Ollama HTTP client, the Redis budget
 // store, the NATS publisher) implements it one layer out. Defining them here (not
@@ -74,37 +74,68 @@ type Provider interface {
 // BUDGET STORE PORT — the per-team token budget (RATE LIMITER, token-denominated)
 // ============================================================================
 
+// Reservation is what Reserve took out of a team's budget and Settle closes again.
+type Reservation struct {
+	// ID names the hold in the store. Empty means nothing is held (the budget is
+	// unlimited, or the store was unreachable and the request was served anyway).
+	ID   string
+	Team string
+	// MaxOutput is the most tokens the answer may use. It is at most what was asked for
+	// and is what the provider must be given as its output limit.
+	MaxOutput int64
+}
+
 // BudgetStore is the per-TEAM token budget gate, the LLM analogue of the inference
 // gateway's rate limiter — but the "tokens" here are LLM tokens, not request
 // tokens, and the bucket is metered per TEAM (the tenant), not per api-key. It
-// realizes the same TOKEN-BUCKET semantics: a team holds up to `budget` tokens per
-// window and a chat both CHECKS availability before serving and DEDUCTS the tokens
-// it actually used after serving.
+// realizes the same TOKEN-BUCKET semantics: a bucket of `budget` tokens that refills
+// over a window.
 //
-// WHY two methods (Check pre-flight, Deduct post-serve) and not one atomic spend:
-// an LLM call's token cost is UNKNOWN until the completion finishes (you don't know
-// how many tokens the model will emit). So we cannot atomically reserve the exact
-// amount up front. The honest two-phase shape is: (1) pre-flight reject a team that
-// is ALREADY over budget (Check), then (2) after serving, subtract the real usage
-// (Deduct). A team can therefore overshoot its budget by at most one in-flight
-// request's worth of tokens — acceptable for a soft cost cap (Billing reconciles
-// the exact ledger). This mirrors the inference gateway's quota checker rationale
-// (eventually-consistent soft cap) adapted to token accounting.
+// WHY RESERVE + SETTLE: the token cost of an LLM call is unknown until it finishes, but
+// its MAXIMUM is known before it starts: the prompt plus the output limit. Reserve
+// takes that maximum out of the bucket in one atomic step before the provider is
+// called; Settle puts back what was not used. Checking first and subtracting only at
+// the end does not work: every request in flight passes the same check, so the
+// overshoot grows with the number of simultaneous requests.
+//
+// A REQUEST THAT MAY USE MORE THAN IS LEFT gets its output limit lowered to what is
+// left, and is refused only when the prompt and one output token do not fit. Refusing
+// it outright would be stricter, but a team whose budget is smaller than the default
+// limit could then never be served at all. The cost of this rule: near the end of a
+// budget answers get short (finish reason LENGTH), and one request with a large limit
+// can hold everything that is left until it settles.
+//
+// WHAT THIS BOUNDS, AND WHAT IT DOES NOT:
+//   - While every provider keeps to its output limit and no prompt is larger than its
+//     estimate, the tokens spent never exceed the budget plus the refill.
+//   - The prompt is estimated. When the provider counts more than was held, Settle
+//     charges the difference, so the balance can go below zero by the sum of those
+//     differences over the requests in flight. Nothing is served until it has refilled.
+//   - When the store is unreachable the gateway serves anyway (fail open), so in that
+//     time nothing is bounded.
+//   - A gateway that dies between Reserve and Settle leaves its hold in place. The
+//     refill returns those tokens like any others: a hold of H tokens is back after
+//     H/budget of a window, so at most one window later. The team has less to spend for
+//     that time, and nothing is lost for ever.
+//   - For an answer that was cut short the amount charged is an estimate unless the
+//     provider gave a count.
 //
 // The TEAM key always comes from the verified claims, NEVER a request field.
 type BudgetStore interface {
-	// Check reports whether the team may proceed (it is not yet over budget) and the
-	// remaining token allowance. An infrastructure error (Redis down) is returned so
-	// the use-case applies its fail-open/closed policy (we fail OPEN for a soft cap:
-	// a transient Redis blip must not block all LLM traffic platform-wide).
-	Check(ctx context.Context, team string) (allowed bool, remaining int64, err error)
-	// Deduct subtracts `tokens` from the team's window allowance AFTER a completion
-	// served. Best-effort and off the response path: the client already has its
-	// answer, so a deduct failure is logged, not surfaced. Returns the new remaining
-	// for observability/GetUsage.
-	Deduct(ctx context.Context, team string, tokens int64) (remaining int64, err error)
+	// Reserve takes prompt + maxOutput tokens out of the team's budget, or prompt + what
+	// is left when that is less. ok is false, and nothing is held, when not even one
+	// output token fits. An infrastructure error (Redis down) is returned so the
+	// use-case applies its policy (we fail OPEN: a transient Redis blip must not block
+	// all LLM traffic platform-wide).
+	Reserve(ctx context.Context, team string, prompt, maxOutput int64) (r Reservation, ok bool, err error)
+	// Settle replaces the reservation by the tokens really used: it gives the rest back,
+	// or charges the extra. used = 0 releases it. Settling the same reservation again
+	// does nothing. A reservation with an empty ID held nothing, so `used` is charged in
+	// full.
+	Settle(ctx context.Context, r Reservation, used int64) error
 	// Usage returns the team's consumed tokens and configured budget for GetUsage.
-	// consumed = budget - remaining (clamped at >= 0).
+	// consumed = budget - remaining (clamped at >= 0), and includes what requests in
+	// flight have reserved.
 	Usage(ctx context.Context, team string) (consumed int64, budget int64, err error)
 }
 
@@ -114,8 +145,8 @@ type BudgetStore interface {
 //
 // THE BUG THIS PORT FIXES: GetUsage reported a correct TOTAL but prompt=0,
 // completion=0 in the breakdown (observed live: total 27, prompt/completion 0). WHY:
-// the only per-team counter was the BudgetStore, whose Deduct takes a single
-// `tokens int64` (the total) — it never saw the prompt/completion SPLIT, so the
+// the only per-team counter was the BudgetStore, which is charged a single
+// `int64` (the total) and never saw the prompt/completion SPLIT, so the
 // breakdown was always zero. The budget bucket is the right shape for a REFILLING
 // rate cap, but the wrong shape for an accurate cumulative breakdown.
 //
@@ -127,7 +158,8 @@ type BudgetStore interface {
 //
 // Conflating them is exactly what zeroed the breakdown.
 type UsageStore interface {
-	// Add records one served completion's prompt + completion tokens for `team`
+	// Add records one completion's prompt + completion tokens for `team`, also for an
+	// answer that was cut short
 	// (total is derived = prompt + completion). Best-effort, post-serve: a record
 	// failure is logged, not surfaced (the client already has its answer).
 	Add(ctx context.Context, team string, promptTokens, completionTokens int32) error
@@ -140,7 +172,8 @@ type UsageStore interface {
 // ============================================================================
 
 // EventPublisher is the port the use-case calls to (a) publish the canonical
-// fp.ai.completion.served cost/audit event after every completion and (b) publish
+// fp.ai.completion.served cost/audit event after every completion (also one that was
+// cut short) and (b) publish
 // the lightweight WARM signal that wakes a scaled-to-zero Ollama (the KEDA
 // ScaledObject scales 0->1 on the AI_REQUESTS stream lag).
 //
@@ -198,6 +231,12 @@ type CompletionServed struct {
 	CostMicroUSD int64
 	CacheHit     bool
 	LatencyMs    int64
+
+	// Partial marks an answer that was cut short (the client left or the provider died
+	// after the first piece). The token counts then cover the prompt plus what was
+	// delivered, and are estimates where the provider gave no count. The text fields stay
+	// empty: judging half an answer as if it were whole would look like bad quality.
+	Partial bool
 
 	// PromptText / ResponseText are the raw turn content, populated ONLY when the
 	// gateway's EvalIncludeText flag is on (see the PII note above). Empty otherwise.

@@ -6,7 +6,9 @@
 //   - failover: a provider that trips its breaker is skipped → the next serves;
 //   - all-down: every provider failing → terminal FinishReasonError + the error;
 //   - budget: an over-budget team → ErrBudgetExceeded (no provider called);
-//   - budget deduct: an under-budget team serves and the used tokens are deducted.
+//   - budget settle: an under-budget team serves and the used tokens are charged.
+//
+// The paths on which an answer is cut short are in settlement_test.go.
 package domain
 
 import (
@@ -69,29 +71,39 @@ func (f *fakeProvider) Chat(ctx context.Context, _ ChatRequest) (<-chan Delta, e
 	return out, nil
 }
 
-// fakeBudget is an in-memory BudgetStore. blocked controls Check; deducted records
-// the last Deduct so a test can assert the post-serve deduction happened.
+// fakeBudget is a BudgetStore that records how each reservation was settled. blocked
+// refuses every request, and grant > 0 lowers the output limit it hands out.
 type fakeBudget struct {
-	blocked     bool
-	checkErr    error
-	budget      int64
-	consumed    int64
-	deductCalls int
-	lastDeduct  int64
+	blocked    bool
+	reserveErr error
+	budget     int64
+	consumed   int64
+	grant      int64
+
+	reserved  []int64 // prompt + output asked for, per Reserve call
+	settled   []int64 // tokens used, per Settle call
+	settleCtx []error // state of the context each Settle ran on
 }
 
-func (b *fakeBudget) Check(_ context.Context, _ string) (bool, int64, error) {
-	if b.checkErr != nil {
-		return false, 0, b.checkErr
+func (b *fakeBudget) Reserve(_ context.Context, team string, prompt, maxOutput int64) (Reservation, bool, error) {
+	if b.reserveErr != nil {
+		return Reservation{}, false, b.reserveErr
 	}
-	return !b.blocked, b.budget - b.consumed, nil
+	if b.blocked {
+		return Reservation{}, false, nil
+	}
+	b.reserved = append(b.reserved, prompt+maxOutput)
+	if b.grant > 0 {
+		maxOutput = min(maxOutput, b.grant)
+	}
+	return Reservation{ID: "hold", Team: team, MaxOutput: maxOutput}, true, nil
 }
 
-func (b *fakeBudget) Deduct(_ context.Context, _ string, tokens int64) (int64, error) {
-	b.deductCalls++
-	b.lastDeduct = tokens
-	b.consumed += tokens
-	return b.budget - b.consumed, nil
+func (b *fakeBudget) Settle(ctx context.Context, _ Reservation, used int64) error {
+	b.settled = append(b.settled, used)
+	b.settleCtx = append(b.settleCtx, ctx.Err())
+	b.consumed += used
+	return nil
 }
 
 func (b *fakeBudget) Usage(_ context.Context, _ string) (int64, int64, error) {
@@ -358,7 +370,7 @@ func TestChatCompletion_OverBudgetRejectsBeforeProviderCall(t *testing.T) {
 	}
 }
 
-func TestChatCompletion_UnderBudgetServesAndDeducts(t *testing.T) {
+func TestChatCompletion_UnderBudgetServesAndSettles(t *testing.T) {
 	t.Parallel()
 	prov := &fakeProvider{kind: ProviderKindStub, words: []string{"a ", "b ", "c"}, promptTok: 4, outputTok: 3}
 	bud := &fakeBudget{blocked: false, budget: 1000}
@@ -370,33 +382,34 @@ func TestChatCompletion_UnderBudgetServesAndDeducts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if bud.deductCalls != 1 {
-		t.Fatalf("expected exactly one Deduct, got %d", bud.deductCalls)
-	}
-	// total = prompt(4) + output(3) = 7; the deducted amount must equal total tokens.
-	if bud.lastDeduct != 7 {
-		t.Fatalf("deducted %d tokens, want 7", bud.lastDeduct)
+	// total = prompt(4) + output(3) = 7; the one settlement must equal total tokens.
+	if len(bud.settled) != 1 || bud.settled[0] != 7 {
+		t.Fatalf("settled %v, want exactly [7]", bud.settled)
 	}
 	if completion.Usage.TotalTokens != 7 {
 		t.Fatalf("completion total = %d, want 7", completion.Usage.TotalTokens)
 	}
 }
 
-func TestChatCompletion_BudgetCheckErrorFailsOpen(t *testing.T) {
+func TestChatCompletion_BudgetReserveErrorFailsOpen(t *testing.T) {
 	t.Parallel()
-	// An infra error on Check must FAIL OPEN (serve anyway) — a Redis blip can't block
+	// An infra error on Reserve must FAIL OPEN (serve anyway): a Redis blip can't block
 	// all LLM traffic platform-wide.
 	prov := &fakeProvider{kind: ProviderKindStub, words: []string{"ok"}, promptTok: 1, outputTok: 1}
-	bud := &fakeBudget{checkErr: errors.New("redis down"), budget: 1000}
+	bud := &fakeBudget{reserveErr: errors.New("redis down"), budget: 1000}
 	svc := newService(t, bud, BreakerTuning{}, prov)
 
 	var got []string
 	if _, err := svc.ChatCompletion(context.Background(), "team-a",
 		ChatRequest{Messages: []Message{{Content: "x"}}}, collectSink(&got)); err != nil {
-		t.Fatalf("expected fail-open serve on budget check error, got %v", err)
+		t.Fatalf("expected fail-open serve on budget reserve error, got %v", err)
 	}
 	if prov.calls != 1 {
 		t.Fatalf("provider should serve on fail-open, calls = %d", prov.calls)
+	}
+	// Redis may be back by the time the answer is complete, so the tokens are still charged.
+	if len(bud.settled) != 1 || bud.settled[0] != 2 {
+		t.Fatalf("settled %v, want exactly [2]", bud.settled)
 	}
 }
 

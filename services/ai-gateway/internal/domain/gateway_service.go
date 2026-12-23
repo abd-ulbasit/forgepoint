@@ -6,13 +6,15 @@
 //
 //	ChatCompletion(team, req, sink):
 //	  1. VALIDATE        — reject empty/malformed requests (ErrInvalidInput).
-//	  2. BUDGET GATE     — Check the team's token budget; over budget → reject
-//	                       (ErrBudgetExceeded) BEFORE any provider call. Team comes
-//	                       from claims (the caller), never the request body.
+//	  2. RESERVE         : hold the most this request can cost in the team's token
+//	                       budget; not covered → reject (ErrBudgetExceeded) BEFORE any
+//	                       provider call. Team comes from claims (the caller), never
+//	                       the request body. The reservation is settled exactly once,
+//	                       on every way out (see settlement.go).
 //	  3. SEMANTIC CACHE  — embed the prompt and look up the nearest cached entry for
 //	                       THIS TEAM by cosine similarity. If best ≥ threshold → CACHE
 //	                       HIT: replay the stored response WITHOUT calling the LLM and
-//	                       WITHOUT deducting model tokens (a hit costs no tokens). The
+//	                       WITHOUT charging model tokens (a hit costs no tokens). The
 //	                       cache is FAIL-OPEN: an embedder/cache error just skips to a
 //	                       normal completion (never blocks chat). Per-team isolated.
 //	  4. WARM SIGNAL     — publish the warm event FIRST so a scaled-to-zero Ollama
@@ -25,10 +27,11 @@
 //	                         - on a clean terminal frame, RecordSuccess and stop.
 //	                       If every candidate is skipped/fails → emit a terminal
 //	                       FinishReasonError frame and return ErrAllProvidersFailed.
-//	  6. METER + DEDUCT  — compute cost, Deduct the used tokens from the team budget
-//	                       (post-serve, best-effort), record the per-team usage
-//	                       breakdown, STORE the (embedding, prompt, response, usage)
-//	                       in the semantic cache, publish fp.ai.completion.served.
+//	  6. METER + SETTLE : compute cost, settle the reservation at the tokens really
+//	                       used, record the per-team usage breakdown, publish
+//	                       fp.ai.completion.served, STORE the (embedding, prompt,
+//	                       response, usage) in the semantic cache. An answer cut short
+//	                       is settled, recorded and published too, but never cached.
 //
 // ============================================================================
 // WHY A SINK CALLBACK INSTEAD OF RETURNING A CHANNEL
@@ -118,8 +121,11 @@ type ServiceDeps struct {
 	Providers *ProviderRegistry
 	// Breakers guards each provider; the failover loop consults it before each call.
 	Breakers BreakerRegistry
-	// Budget is the per-team token budget gate (check pre-flight, deduct post-serve).
+	// Budget is the per-team token budget (reserve pre-flight, settle post-serve).
 	Budget BudgetStore
+	// DefaultMaxTokens is the output limit for a request that sets none (<= 0 → 1024).
+	// Every request gets a limit: without one a reservation would have no upper bound.
+	DefaultMaxTokens int32
 	// Usage is the per-team prompt/completion/total accumulator that backs GetUsage's
 	// BREAKDOWN (the bug fix). Separate from Budget because usage accumulates while the
 	// budget refills. Nil disables the accumulator (Usage then falls back to Budget's
@@ -158,11 +164,16 @@ type ServiceDeps struct {
 // question misses, loose enough that paraphrases/case/punctuation differences hit.
 const defaultCacheThreshold = 0.95
 
+// defaultMaxTokens is the output limit when neither the request nor the configuration
+// sets one. The Anthropic adapter already used the same number.
+const defaultMaxTokens = 1024
+
 // gatewayService is the concrete use-case.
 type gatewayService struct {
 	providers       *ProviderRegistry
 	breakers        BreakerRegistry
 	budget          BudgetStore
+	maxTokens       int32
 	usage           UsageStore
 	embedder        Embedder
 	cache           SemanticCache
@@ -187,10 +198,15 @@ func NewGatewayService(deps ServiceDeps) GatewayService {
 	if threshold <= 0 {
 		threshold = defaultCacheThreshold
 	}
+	maxTokens := deps.DefaultMaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
 	return &gatewayService{
 		providers:       deps.Providers,
 		breakers:        deps.Breakers,
 		budget:          deps.Budget,
+		maxTokens:       maxTokens,
 		usage:           deps.Usage,
 		embedder:        deps.Embedder,
 		cache:           deps.Cache,
@@ -226,26 +242,40 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 		return Completion{}, ErrModelNotAllowed
 	}
 
-	// --- 2. BUDGET GATE (pre-flight, claims-derived team) --------------------
-	// Check whether the team is ALREADY over budget. The token cost of THIS call is
-	// unknown until it finishes (we can't reserve it), so this only rejects a team
-	// that has already exhausted its window — the honest soft-cap shape (see the
-	// BudgetStore port doc). A non-nil error is an infra failure: we FAIL OPEN (serve
-	// anyway) because a transient Redis blip must not block all LLM traffic; the cap
-	// is soft and Billing reconciles the exact ledger.
-	if team != "" && s.budget != nil {
-		allowed, _, err := s.budget.Check(ctx, team)
-		if err == nil && !allowed {
-			return Completion{}, ErrBudgetExceeded
-		}
-		// err != nil → fail open (fall through and serve).
+	// --- 2. RESERVE (pre-flight, claims-derived team) ------------------------
+	// The request gets an output limit here, and the providers receive that limit. A
+	// negative value counts as unset: Ollama reads -1 as "no limit".
+	asked := req.MaxTokens
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = s.maxTokens
 	}
+	// Hold the most this call can cost before anything is spent, so requests that run at
+	// the same time cannot all spend the same tokens. When the budget has less left than
+	// the request may use, the store lowers the limit (see the BudgetStore port doc).
+	// A non-nil error is an infra failure: we FAIL OPEN (serve anyway) because a transient
+	// Redis blip must not block all LLM traffic. Such a request is still charged after.
+	account := &bill{svc: s, team: team, reservation: Reservation{Team: team}, start: s.now()}
+	if team != "" && s.budget != nil {
+		held, ok, err := s.budget.Reserve(ctx, team, promptHold(req.Messages), int64(req.MaxTokens))
+		switch {
+		case err != nil:
+			slog.WarnContext(ctx, "ai-gateway: budget reserve failed, serving without a reservation (fail-open)",
+				slog.String("team", team), slog.String("error", err.Error()))
+		case !ok:
+			return Completion{}, ErrBudgetExceeded
+		default:
+			account.reservation = held
+			req.MaxTokens = int32(held.MaxOutput) //nolint:gosec // never above the int32 asked for
+		}
+	}
+	account.req = req
+	defer account.close(ctx)
 
 	// --- 3. SEMANTIC CACHE LOOKUP (per-team, fail-open) ----------------------
 	// If both the embedder and the cache are wired (AI_CACHE_ENABLED), embed THIS
 	// prompt and look up the nearest cached completion for THIS TEAM. A hit (best
 	// similarity >= threshold) REPLAYS the stored response WITHOUT calling any provider
-	// and WITHOUT deducting tokens — a cache hit costs zero model tokens (the whole
+	// and WITHOUT charging tokens: a cache hit costs zero model tokens (the whole
 	// point: GPTCache/Portkey semantics). The cache is FAIL-OPEN at every step: a nil
 	// embedder/cache, an embed error, or a lookup error all fall through to a normal
 	// completion (the cache is an optimization, NEVER a dependency that can block chat).
@@ -281,7 +311,7 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 			} else if found && similarity >= s.cacheThreshold {
 				// CACHE HIT. Replay the stored response as a SINGLE non-terminal delta, then
 				// return the terminal summary the handler turns into the final frame. We skip
-				// the provider call AND the budget Deduct (a hit costs no tokens), and publish
+				// the provider call and charge nothing (a hit costs no tokens), and publish
 				// the served event with CacheHit=true so Billing/audit see a zero-provider-cost
 				// served fact. If the sink fails mid-replay (client gone) we abort like any
 				// other sink failure — no provider was touched.
@@ -326,8 +356,9 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 	// the failover invariants are untouched — it only observes. When NEITHER consumer
 	// needs the text we use the caller's sink directly (zero overhead / no buffering).
 	// NOTE on mid-stream failure: if a provider streams partial tokens and then aborts
-	// (errStreamAborted), we never reach the publish/store block (the loop returns
-	// terminal), so a partial answer is never captured — only a CLEAN completion is.
+	// (errStreamAborted), we never reach the store block (the loop returns terminal), so
+	// a partial answer is never cached. It is still charged and published, by the
+	// deferred account.close, but without its text.
 	captureText := cacheEligible || s.evalIncludeText
 	var responseText string
 	streamSink := sink
@@ -344,12 +375,11 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 	}
 
 	start := s.now()
+	account.start = start
 	var (
-		served   bool
-		servedBy ProviderKind
-		usage    TokenUsage
-		finish   = FinishReasonError
-		lastErr  = ErrAllProvidersFailed
+		served  bool
+		finish  = FinishReasonError
+		lastErr = ErrAllProvidersFailed
 	)
 
 	for _, p := range candidates {
@@ -360,7 +390,8 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 			continue
 		}
 
-		u, fr, err := s.streamOne(ctx, p, req, streamSink)
+		account.attempt = attempt{provider: p.Kind()} // a failed earlier attempt served nothing
+		fr, err := s.streamOne(ctx, p, req, streamSink, &account.attempt)
 		if err != nil {
 			// streamOne classifies the failure into three buckets:
 			//
@@ -400,7 +431,7 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 		}
 		// Clean stream: record success and stop failing over.
 		breaker.RecordSuccess()
-		served, servedBy, usage, finish = true, p.Kind(), u, fr
+		served, finish = true, fr
 		break
 	}
 
@@ -416,15 +447,13 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 		return Completion{FinishReason: FinishReasonError, Latency: latency}, wrapFailover(lastErr)
 	}
 
-	// --- 6. METER + DEDUCT + STORE + EVENT ----------------------------------
-	// This is the MISS path: a provider actually served, so we price it, deduct the
-	// real tokens, record the usage breakdown, STORE the completion in the cache (so a
-	// near-duplicate next time hits), and publish the served event (CacheHit=false).
-	//
-	// Price the completion from the served provider's rate and the real token counts.
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	usage.CostMicroUSD = costMicroUSD(servedBy, usage.PromptTokens, usage.CompletionTokens)
-
+	// --- 6. METER + SETTLE + EVENT + STORE ----------------------------------
+	// This is the MISS path: a provider actually served, so we price it, settle the
+	// reservation at the real tokens, record the usage breakdown, publish the served
+	// event (CacheHit=false), and STORE the completion in the cache (so a near-duplicate
+	// next time hits).
+	usage := account.usage()
+	servedBy := account.attempt.provider
 	completion := Completion{
 		ServedBy:     servedBy,
 		Usage:        usage,
@@ -433,24 +462,20 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 		Latency:      latency,
 	}
 
-	// Deduct the ACTUAL tokens used from the team's window (post-serve). Best-effort:
-	// the client already has its answer, so a deduct error is swallowed (logging is the
-	// adapter's job). This is the second half of the two-phase budget (see port doc).
-	if team != "" && s.budget != nil && usage.TotalTokens > 0 {
-		_, _ = s.budget.Deduct(ctx, team, int64(usage.TotalTokens)) //nolint:errcheck // best-effort soft cap
-	}
-
-	// Record the prompt/completion SPLIT in the monotonic usage accumulator (the
-	// GetUsage breakdown fix). Separate from the budget bucket on purpose: the budget
-	// REFILLS (a rate cap) and only ever saw the TOTAL via Deduct, which is exactly
-	// what zeroed the breakdown; this accumulator keeps prompt vs completion distinct.
-	// Best-effort, post-serve: a record error is logged, never surfaced.
-	if team != "" && s.usage != nil && usage.TotalTokens > 0 {
-		if addErr := s.usage.Add(ctx, team, usage.PromptTokens, usage.CompletionTokens); addErr != nil {
-			slog.WarnContext(ctx, "ai-gateway: usage accumulator Add failed (breakdown may lag)",
-				slog.String("team", team), slog.String("error", addErr.Error()))
+	ev := account.event(usage, latency)
+	// L4 QUALITY EVAL: attach the raw prompt+response ONLY when explicitly opted in
+	// (evalIncludeText). promptText may already be set by the cache stage; if not
+	// (cache off, eval on) we compute it here from the same concatenation the cache
+	// would use. PII discipline: with the flag off, both stay "" and omitempty drops
+	// them from the wire entirely (event identical to the pre-L4 shape).
+	if s.evalIncludeText {
+		ev.PromptText = promptText
+		if ev.PromptText == "" {
+			ev.PromptText = promptForEmbedding(req.Messages)
 		}
+		ev.ResponseText = responseText
 	}
+	account.charge(ctx, ev)
 
 	// STORE-ON-MISS: append this completion to THIS TEAM's cache so a future near-
 	// duplicate prompt hits. Gated on cacheEligible (the cache is on AND we have a real
@@ -458,7 +483,12 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 	// vector) and a non-empty answer. Best-effort: a store error doesn't fail the
 	// completion the client already received. The adapter bounds+TTLs the per-team list
 	// so it can't grow unbounded; the team is the keyspace, never a field on the entry.
-	if cacheEligible && responseText != "" {
+	//
+	// An answer that ended at a limit the GATEWAY chose (the default, or a budget that was
+	// almost empty) is not stored: the next caller would get the cut-off text back as a
+	// complete answer.
+	cutByGateway := finish == FinishReasonLength && req.MaxTokens != asked
+	if cacheEligible && responseText != "" && !cutByGateway {
 		entry := CachedCompletion{
 			Embedding: queryEmbedding,
 			Prompt:    promptText,
@@ -470,36 +500,6 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 			slog.WarnContext(ctx, "ai-gateway: semantic cache store-on-miss failed (best-effort)",
 				slog.String("team", team), slog.String("error", storeErr.Error()))
 		}
-	}
-
-	// Publish the canonical cost/audit event (best-effort, off the response path).
-	if s.publisher != nil {
-		ev := CompletionServed{
-			RequestID:    req.RequestID,
-			Team:         team,
-			Model:        req.Model,
-			Provider:     servedBy,
-			PromptTokens: usage.PromptTokens,
-			OutputTokens: usage.CompletionTokens,
-			TotalTokens:  usage.TotalTokens,
-			CostMicroUSD: usage.CostMicroUSD,
-			CacheHit:     false,
-			LatencyMs:    latency.Milliseconds(),
-		}
-		// L4 QUALITY EVAL: attach the raw prompt+response ONLY when explicitly opted in
-		// (evalIncludeText). promptText may already be set by the cache stage; if not
-		// (cache off, eval on) we compute it here from the same concatenation the cache
-		// would use. PII discipline: with the flag off, both stay "" and omitempty drops
-		// them from the wire entirely (event identical to the pre-L4 shape).
-		if s.evalIncludeText {
-			pt := promptText
-			if pt == "" {
-				pt = promptForEmbedding(req.Messages)
-			}
-			ev.PromptText = pt
-			ev.ResponseText = responseText
-		}
-		_ = s.publisher.PublishCompletionServed(ctx, ev) //nolint:errcheck // best-effort
 	}
 
 	return completion, nil
@@ -523,13 +523,19 @@ var errSinkFailed = errors.New("ai-gateway: sink (client stream) failed")
 var errStreamAborted = errors.New("ai-gateway: stream aborted after partial output")
 
 // streamOne attempts ONE provider: start the stream, then forward each delta to the
-// sink until the terminal frame. It returns:
-//   - (usage, finishReason, nil)            on a clean completion,
-//   - (_, _, <provider error>)              if the provider failed to START or sent an
+// sink until the terminal frame. `got` collects what the provider did, which is what the
+// caller charges for however the attempt ends. It returns:
+//   - (finishReason, nil)                on a clean completion,
+//   - (_, <provider error>)              if the provider failed to START or sent an
 //     in-band error frame BEFORE any token was forwarded (failover: try next),
-//   - (_, _, errStreamAborted)              if the provider errored AFTER ≥1 token was
+//   - (_, errStreamAborted)              if the provider errored AFTER ≥1 token was
 //     forwarded (in-band error frame or early channel close) — TERMINAL, no failover,
-//   - (_, _, errSinkFailed)                 if forwarding to the caller failed (abort).
+//   - (_, errSinkFailed)                 if forwarding to the caller failed (abort).
+//
+// THE PROVIDER ALWAYS STOPS: each attempt has its own context, cancelled when streamOne
+// returns. After a sink error nobody reads the channel any more, so without this the
+// provider's goroutine would sit on its next send, and the backend would keep
+// generating, until the RPC's own context ended.
 //
 // THE NO-TOKENS-FORWARDED INVARIANT (enforced, not just hoped): we keep a `forwarded`
 // flag that flips the first time we successfully push a non-terminal delta to the
@@ -542,11 +548,14 @@ var errStreamAborted = errors.New("ai-gateway: stream aborted after partial outp
 // provider, so the loop must NOT stream a second provider's full answer on top of it.
 // This is the difference between "retry safe" and "garbled output" — and it is now
 // a state flag, not a comment.
-func (s *gatewayService) streamOne(ctx context.Context, p Provider, req ChatRequest, sink Sink) (TokenUsage, FinishReason, error) {
+func (s *gatewayService) streamOne(ctx context.Context, p Provider, req ChatRequest, sink Sink, got *attempt) (FinishReason, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	ch, err := p.Chat(ctx, req)
 	if err != nil {
 		// START failure — nothing forwarded; the loop fails over to the next provider.
-		return TokenUsage{}, FinishReasonError, err
+		return FinishReasonError, err
 	}
 
 	// forwarded tracks whether ANY non-terminal delta reached the client on this
@@ -554,6 +563,7 @@ func (s *gatewayService) streamOne(ctx context.Context, p Provider, req ChatRequ
 	// whether a later provider failure is recoverable (failover) or terminal (abort).
 	forwarded := false
 	for delta := range ch {
+		got.see(delta.Usage)
 		if delta.Done {
 			// Terminal frame.
 			if delta.FinishReason == FinishReasonError {
@@ -561,36 +571,38 @@ func (s *gatewayService) streamOne(ctx context.Context, p Provider, req ChatRequ
 				// would garble the client's stream → errStreamAborted (terminal). If nothing
 				// was forwarded yet, it is an ordinary provider failure → failover.
 				if forwarded {
-					return TokenUsage{}, FinishReasonError, fmt.Errorf("%w: in-band error frame", errStreamAborted)
+					return FinishReasonError, fmt.Errorf("%w: in-band error frame", errStreamAborted)
 				}
-				return TokenUsage{}, FinishReasonError, ErrAllProvidersFailed
+				return FinishReasonError, ErrAllProvidersFailed
 			}
-			return delta.Usage, delta.FinishReason, nil
+			return delta.FinishReason, nil
 		}
 		// Non-terminal token delta: forward it to the caller. A send error means the
 		// client/stream is gone — abort the whole completion (not a provider fault).
+		got.started = true
 		if err := sink(delta); err != nil {
-			return TokenUsage{}, FinishReasonError, errSinkFailed
+			return FinishReasonError, errSinkFailed
 		}
 		forwarded = true
+		got.delivered.add(delta.Text)
 	}
 	// Channel closed without a Done frame: the provider violated the contract (or ctx
 	// was cancelled, closing it early). If we had already forwarded tokens, this is the
 	// mid-stream-drop case (e.g. an OOM-killed Ollama): TERMINAL, no failover. If nothing
 	// was forwarded, it is a clean start-time miss and the loop can safely fail over.
 	if forwarded {
-		return TokenUsage{}, FinishReasonError, fmt.Errorf("%w: channel closed without terminal frame", errStreamAborted)
+		return FinishReasonError, fmt.Errorf("%w: channel closed without terminal frame", errStreamAborted)
 	}
-	return TokenUsage{}, FinishReasonError, ErrAllProvidersFailed
+	return FinishReasonError, ErrAllProvidersFailed
 }
 
 // finishCacheHit builds the terminal Completion for a CACHE HIT and publishes the
 // served event with CacheHit=true. It is the deliberate counterpart to the MISS
-// path's METER+DEDUCT block — and it OMITS exactly the two things a hit must skip:
+// path's METER + SETTLE block, and it OMITS exactly the two things a hit must skip:
 //
-//   - NO budget Deduct: a cache hit costs ZERO model tokens (no provider was called),
-//     so deducting the stored entry's tokens would wrongly charge the team for an LLM
-//     call that never happened. This skip is the cache's entire economic payoff.
+//   - NO charge: a cache hit costs ZERO model tokens (no provider was called), so
+//     charging the stored entry's tokens would wrongly bill the team for an LLM call
+//     that never happened. The deferred account.close gives the whole reservation back.
 //   - NO usage.Add: same reasoning — the GetUsage breakdown should reflect tokens
 //     ACTUALLY consumed from a provider; a replayed answer consumed none.
 //
@@ -626,7 +638,7 @@ func (s *gatewayService) finishCacheHit(ctx context.Context, team string, req Ch
 			ev.PromptText = entry.Prompt
 			ev.ResponseText = entry.Response
 		}
-		_ = s.publisher.PublishCompletionServed(ctx, ev) //nolint:errcheck // best-effort
+		s.publishServed(ctx, ev)
 	}
 
 	return Completion{
@@ -687,9 +699,10 @@ func (s *gatewayService) Providers() []ProviderSnapshot {
 //
 //   - the UsageStore accumulator gives the prompt/completion/total BREAKDOWN. It is
 //     MONOTONIC (only goes up) and keeps prompt vs completion distinct — the budget
-//     bucket never could, because Deduct only ever saw the TOTAL, which is why the
+//     bucket never could, because it only ever sees the TOTAL, which is why the
 //     breakdown read prompt=0/completion=0.
-//   - the BudgetStore gives the budget + remaining (a REFILLING rate cap), the right
+//   - the BudgetStore gives the budget + remaining (a REFILLING rate cap, minus what
+//     requests in flight have reserved), the right
 //     source for "how much allowance is left", which an ever-rising accumulator can't
 //     answer.
 //

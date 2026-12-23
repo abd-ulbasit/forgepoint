@@ -1,4 +1,4 @@
-// tokens.go — a deterministic token-count ESTIMATOR for providers/usage.
+// tokens.go: token-count ESTIMATES for the provider adapters.
 //
 // ============================================================================
 // WHY ESTIMATE TOKENS HERE (and where the real counts come from)
@@ -23,37 +23,13 @@
 package providers
 
 import (
-	"strings"
-
 	"github.com/abd-ulbasit/forgepoint/services/ai-gateway/internal/domain"
 )
 
-// estimateTokens returns a deterministic, non-negative token estimate for a string.
-// max(word count, char/4) so neither a sentence of short words nor a single long
-// token is undercounted. Empty string → 0.
-func estimateTokens(s string) int32 {
-	if s == "" {
-		return 0
-	}
-	words := len(strings.Fields(s))
-	chars := len([]rune(s)) / 4
-	n := words
-	if chars > n {
-		n = chars
-	}
-	if n < 1 {
-		n = 1 // any non-empty content is at least one token.
-	}
-	return int32(n)
-}
-
 // promptTokenCount sums the estimated tokens across all input message contents. This
 // is the stub's prompt-token figure and the fallback when a real backend omits its
-// prompt_eval_count.
+// prompt_eval_count. The estimator itself lives in the domain because the use case also
+// needs it, to charge for an answer that was cut short.
 func promptTokenCount(messages []domain.Message) int32 {
-	var total int32
-	for _, m := range messages {
-		total += estimateTokens(m.Content)
-	}
-	return total
+	return domain.EstimatePromptTokens(messages)
 }
