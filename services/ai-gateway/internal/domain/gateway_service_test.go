@@ -80,14 +80,15 @@ type fakeBudget struct {
 	consumed   int64
 	grant      int64
 
-	reserved  []int64 // prompt + output asked for, per Reserve call
-	settled   []int64 // tokens used, per Settle call
-	settleCtx []error // state of the context each Settle ran on
+	reserved  []int64       // prompt + output asked for, per Reserve call
+	settled   []int64       // tokens used, per Settle call
+	closed    []Reservation // the reservation, per Settle call
+	settleCtx []error       // state of the context each Settle ran on
 }
 
 func (b *fakeBudget) Reserve(_ context.Context, team string, prompt, maxOutput int64) (Reservation, bool, error) {
 	if b.reserveErr != nil {
-		return Reservation{}, false, b.reserveErr
+		return Reservation{ID: "hold", Team: team, MaxOutput: maxOutput, Unconfirmed: true}, false, b.reserveErr
 	}
 	if b.blocked {
 		return Reservation{}, false, nil
@@ -99,7 +100,8 @@ func (b *fakeBudget) Reserve(_ context.Context, team string, prompt, maxOutput i
 	return Reservation{ID: "hold", Team: team, MaxOutput: maxOutput}, true, nil
 }
 
-func (b *fakeBudget) Settle(ctx context.Context, _ Reservation, used int64) error {
+func (b *fakeBudget) Settle(ctx context.Context, r Reservation, used int64) error {
+	b.closed = append(b.closed, r)
 	b.settled = append(b.settled, used)
 	b.settleCtx = append(b.settleCtx, ctx.Err())
 	b.consumed += used
@@ -410,6 +412,10 @@ func TestChatCompletion_BudgetReserveErrorFailsOpen(t *testing.T) {
 	// Redis may be back by the time the answer is complete, so the tokens are still charged.
 	if len(bud.settled) != 1 || bud.settled[0] != 2 {
 		t.Fatalf("settled %v, want exactly [2]", bud.settled)
+	}
+	// Redis may have taken the hold before its answer was lost, so Settle must hear of it.
+	if r := bud.closed[0]; r.ID != "hold" || !r.Unconfirmed {
+		t.Fatalf("settled reservation %+v, want the unconfirmed one that Reserve returned", r)
 	}
 }
 

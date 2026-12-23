@@ -48,7 +48,7 @@ func TestRefillRateDerivedFromWindow(t *testing.T) {
 
 func TestReleaseWithoutHoldIsNoop(t *testing.T) {
 	t.Parallel()
-	// Nothing was held and nothing was used: Redis is not touched (rdb nil → no panic).
+	// No reservation, so nothing to settle: Redis is not touched (rdb nil → no panic).
 	b := NewRedisBudget(nil, Config{Budget: 1000, WindowSeconds: 3600})
 	if err := b.Settle(context.Background(), domain.Reservation{Team: "team-a"}, 0); err != nil {
 		t.Fatalf("Settle(0) without a hold: %v", err)

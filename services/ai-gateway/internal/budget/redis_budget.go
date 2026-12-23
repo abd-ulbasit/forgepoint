@@ -27,7 +27,8 @@
 //	─────────────────────────────────────────────────────────────────────────
 //	fp:ai:budget:<team>       HASH  tokens (float)      remaining tokens in window
 //	                                ts     (float, ms)   last refill timestamp
-//	fp:ai:budget-hold:<id>    STR   tokens (int)        what one request has reserved
+//	fp:ai:budget-hold:<id>    STR   tokens (int)        what one request has reserved,
+//	                                or "settled"         see WHEN THE ANSWER IS LOST
 //
 // One hash per team. `tokens` is what is left after spending AND after the holds of
 // requests in flight; it refills toward `budget` at budget/windowSeconds tokens/sec (a
@@ -40,6 +41,13 @@
 // tokens back twice would create budget out of nothing. Settle deletes the hold key in
 // the same script that returns the tokens, so a repeated call finds no hold and changes
 // nothing. A repeated Reserve finds its own hold and returns the same answer.
+//
+// WHEN THE ANSWER IS LOST: if every try of a Reserve times out, the gateway does not know
+// whether it holds anything. It keeps the id and marks the reservation unconfirmed. Settle
+// then closes the hold if there is one and charges the use in full if there is none. It
+// leaves "settled" in the hold key instead of deleting it. That keeps a repeated Settle
+// from charging twice, and a Reserve that reaches Redis late from holding tokens for a
+// request that is already over.
 //
 // A CRASHED GATEWAY leaves its hold key and the lowered balance behind. No cleanup job
 // is needed: the hash refills to `budget` within one window whatever happened to it, and
@@ -106,8 +114,9 @@ return math.floor(tokens)
 // Returns the granted output, or 0 when not even one output token fits (nothing held).
 const reserveScript = refillLua + `
 local prompt = tonumber(ARGV[4])
-local held   = tonumber(redis.call('GET', KEYS[2]))
-if held then return held - prompt end   -- a repeat of a call that already worked.
+local hold   = redis.call('GET', KEYS[2])
+if hold == 'settled' then return 0 end           -- too late: the request is over.
+if hold then return tonumber(hold) - prompt end   -- a repeat of a call that already worked.
 
 local output = math.min(tonumber(ARGV[5]), math.floor(tokens) - prompt)
 if output < 1 then
@@ -122,19 +131,23 @@ return output
 
 // settleScript replaces a hold by the tokens really used.
 //
-//	KEYS[2]      the hold key; absent for a request that was served without a hold
-//	ARGV[4] used tokens really used (0 = release)
+//	KEYS[2]             the hold key
+//	ARGV[4] used        tokens really used (0 = release)
+//	ARGV[5] unconfirmed 1 when the gateway does not know whether the hold exists
 //
-// Returns 1, or 0 when the hold is gone: settled before, or older than a full refill.
+// Returns 1, or 0 when there is nothing to settle: it was settled before, or a confirmed
+// hold has expired, which means that the refill has already returned it.
 // The balance may go below zero when more was used than held; it refills from there.
 const settleScript = refillLua + `
-local held = 0
-if KEYS[2] then
-  held = tonumber(redis.call('GET', KEYS[2]))
-  if not held then return 0 end
+local unconfirmed = ARGV[5] == '1'
+local hold = redis.call('GET', KEYS[2])
+if hold == 'settled' or not (hold or unconfirmed) then return 0 end
+if unconfirmed then
+  redis.call('SET', KEYS[2], 'settled', 'PX', ttl_ms)
+else
   redis.call('DEL', KEYS[2])
 end
-tokens = math.min(budget, tokens + held - tonumber(ARGV[4]))
+tokens = math.min(budget, tokens + tonumber(hold or 0) - tonumber(ARGV[4]))
 save()
 return 1
 `
@@ -196,35 +209,36 @@ func NewRedisBudget(rdb *goredis.Client, cfg Config) *RedisBudget {
 var _ domain.BudgetStore = (*RedisBudget)(nil)
 
 // Reserve holds prompt + maxOutput tokens, or less output when less is left. An
-// UNLIMITED budget holds nothing and grants the full maxOutput.
+// UNLIMITED budget holds nothing and grants the full maxOutput. An error comes with an
+// unconfirmed reservation, because the script may have run.
 func (b *RedisBudget) Reserve(ctx context.Context, team string, prompt, maxOutput int64) (domain.Reservation, bool, error) {
 	r := domain.Reservation{Team: team, MaxOutput: maxOutput}
 	if b.budget <= 0 {
 		return r, true, nil
 	}
-	id := rand.Text()
-	granted, err := b.run(ctx, reserve, []string{teamPrefix + team, holdPrefix + id}, prompt, maxOutput)
+	r.ID = rand.Text()
+	granted, err := b.run(ctx, reserve, []string{teamPrefix + team, holdPrefix + r.ID}, prompt, maxOutput)
 	if err != nil {
-		return domain.Reservation{}, false, err
+		r.Unconfirmed = true
+		return r, false, err
 	}
 	if granted < 1 {
 		return domain.Reservation{}, false, nil
 	}
-	r.ID, r.MaxOutput = id, granted
+	r.MaxOutput = granted
 	return r, true, nil
 }
 
-// Settle replaces the hold by the tokens really used. Without a hold (the store was down
-// when the request started) it charges `used` in full.
+// Settle replaces the hold by the tokens really used.
 func (b *RedisBudget) Settle(ctx context.Context, r domain.Reservation, used int64) error {
-	if b.budget <= 0 || (r.ID == "" && used <= 0) {
+	if b.budget <= 0 || r.ID == "" {
 		return nil
 	}
-	keys := []string{teamPrefix + r.Team}
-	if r.ID != "" {
-		keys = append(keys, holdPrefix+r.ID)
+	unconfirmed := 0
+	if r.Unconfirmed {
+		unconfirmed = 1
 	}
-	_, err := b.run(ctx, settle, keys, max(used, 0))
+	_, err := b.run(ctx, settle, []string{teamPrefix + r.Team, holdPrefix + r.ID}, max(used, 0), unconfirmed)
 	return err
 }
 

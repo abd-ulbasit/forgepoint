@@ -169,8 +169,10 @@ func TestSettle(t *testing.T) {
 			mustSettle(t, b, r, 80)
 			mustSettle(t, b, r, 0)
 		}, 800},
-		{"without a hold the use is charged in full", func() {
-			mustSettle(t, b, domain.Reservation{Team: team}, 50)
+		{"unconfirmed and never held: the use is charged in full, once", func() {
+			r := domain.Reservation{ID: "never-held", Team: team, Unconfirmed: true}
+			mustSettle(t, b, r, 50)
+			mustSettle(t, b, r, 50)
 		}, 750},
 		{"the limit is lowered to what is left", func() {
 			r := mustReserve(t, b, 10, 5000)

@@ -253,13 +253,15 @@ func (s *gatewayService) ChatCompletion(ctx context.Context, team string, req Ch
 	// the same time cannot all spend the same tokens. When the budget has less left than
 	// the request may use, the store lowers the limit (see the BudgetStore port doc).
 	// A non-nil error is an infra failure: we FAIL OPEN (serve anyway) because a transient
-	// Redis blip must not block all LLM traffic. Such a request is still charged after.
+	// Redis blip must not block all LLM traffic. Such a request is still charged after, and
+	// its reservation is kept: Redis may have taken the hold before the answer was lost.
 	account := &bill{svc: s, team: team, reservation: Reservation{Team: team}, start: s.now()}
 	if team != "" && s.budget != nil {
 		held, ok, err := s.budget.Reserve(ctx, team, promptHold(req.Messages), int64(req.MaxTokens))
 		switch {
 		case err != nil:
-			slog.WarnContext(ctx, "ai-gateway: budget reserve failed, serving without a reservation (fail-open)",
+			account.reservation = held
+			slog.WarnContext(ctx, "ai-gateway: budget reserve failed, serving without a confirmed reservation (fail-open)",
 				slog.String("team", team), slog.String("error", err.Error()))
 		case !ok:
 			return Completion{}, ErrBudgetExceeded

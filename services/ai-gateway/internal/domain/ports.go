@@ -76,10 +76,13 @@ type Provider interface {
 
 // Reservation is what Reserve took out of a team's budget and Settle closes again.
 type Reservation struct {
-	// ID names the hold in the store. Empty means nothing is held (the budget is
-	// unlimited, or the store was unreachable and the request was served anyway).
+	// ID names the hold in the store. Empty means there is nothing to settle (the budget
+	// is unlimited).
 	ID   string
 	Team string
+	// Unconfirmed is set when the store gave no answer: the hold may exist or not. Settle
+	// finds out, so the request pays what it used and not the hold on top of that.
+	Unconfirmed bool
 	// MaxOutput is the most tokens the answer may use. It is at most what was asked for
 	// and is what the provider must be given as its output limit.
 	MaxOutput int64
@@ -117,6 +120,8 @@ type Reservation struct {
 //     refill returns those tokens like any others: a hold of H tokens is back after
 //     H/budget of a window, so at most one window later. The team has less to spend for
 //     that time, and nothing is lost for ever.
+//   - The same holds when the store takes a hold, its answer is lost, and Settle cannot
+//     reach the store either. When Settle does reach it, the hold is closed as usual.
 //   - For an answer that was cut short the amount charged is an estimate unless the
 //     provider gave a count.
 //
@@ -126,12 +131,13 @@ type BudgetStore interface {
 	// is left when that is less. ok is false, and nothing is held, when not even one
 	// output token fits. An infrastructure error (Redis down) is returned so the
 	// use-case applies its policy (we fail OPEN: a transient Redis blip must not block
-	// all LLM traffic platform-wide).
+	// all LLM traffic platform-wide). The store may have taken the hold before its answer
+	// was lost, so an error comes with an Unconfirmed reservation that must be settled too.
 	Reserve(ctx context.Context, team string, prompt, maxOutput int64) (r Reservation, ok bool, err error)
 	// Settle replaces the reservation by the tokens really used: it gives the rest back,
 	// or charges the extra. used = 0 releases it. Settling the same reservation again
-	// does nothing. A reservation with an empty ID held nothing, so `used` is charged in
-	// full.
+	// does nothing. When an Unconfirmed reservation turns out to hold nothing, `used` is
+	// charged in full.
 	Settle(ctx context.Context, r Reservation, used int64) error
 	// Usage returns the team's consumed tokens and configured budget for GetUsage.
 	// consumed = budget - remaining (clamped at >= 0), and includes what requests in
