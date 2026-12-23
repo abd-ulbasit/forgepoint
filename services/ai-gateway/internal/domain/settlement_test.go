@@ -44,8 +44,9 @@ func (p *panicProvider) Chat(context.Context, ChatRequest) (<-chan Delta, error)
 	panic("provider bug")
 }
 
-// countingProvider puts its prompt count on the first piece and then dies, the way the
-// Anthropic adapter behaves when the connection drops.
+// countingProvider puts its prompt count on the first piece and then closes its channel
+// early, as the Anthropic adapter does on a malformed event. (When the connection drops,
+// that adapter sends a normal final frame instead, so the answer counts as complete.)
 type countingProvider struct{ fakeProvider }
 
 func (p *countingProvider) Chat(context.Context, ChatRequest) (<-chan Delta, error) {
@@ -361,5 +362,21 @@ func TestTokenEstimates(t *testing.T) {
 	}
 	if got := EstimateTokens("a b c d e f"); got != 6 {
 		t.Errorf("six words = %d tokens, want 6", got)
+	}
+}
+
+// The estimate of what was delivered never goes above the limit the provider was given,
+// so an estimate alone cannot charge more output than was reserved.
+func TestChatCompletion_EstimatedOutputStaysWithinTheLimit(t *testing.T) {
+	t.Parallel()
+	bud := &fakeBudget{}
+	svc := newService(t, bud, BreakerTuning{}, &fakeProvider{kind: ProviderKindStub, words: words(9)})
+	req := userReq("hello")
+	req.MaxTokens = 4
+	if _, err := svc.ChatCompletion(context.Background(), "team-a", req, func(Delta) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(bud.settled) != 1 || bud.settled[0] != 5 {
+		t.Errorf("settled %v, want exactly [5]: 1 prompt token and the limit of 4", bud.settled)
 	}
 }
