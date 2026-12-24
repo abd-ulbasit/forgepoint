@@ -56,7 +56,7 @@ services:
   # NATS — Async event bus (JetStream for persistence)
   # ==========================================================================
   nats:
-    image: nats:2.11.17@sha256:c991221cdddd53a24893cd18a90faf7a42396108496aed076bb982a349e76484
+    image: nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
     # --user/--pass: clients must authenticate (nats://fp:<NATS_PASSWORD>@host).
     command: ["--jetstream", "--http_port", "8222", "--user", "fp", "--pass", "${NATS_PASSWORD:-fp}", "-DV"]
     ports:
@@ -92,7 +92,7 @@ services:
   # REDIS — Caching (registry read model, rate limiting, sessions)
   # ==========================================================================
   redis:
-    image: redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
+    image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
     # requirepass: every command needs AUTH (redis://:<REDIS_PASSWORD>@host:6379).
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-fp}"]
     ports:
@@ -148,7 +148,7 @@ services:
   # PROMETHEUS — Metrics collection (pull-based scraping)
   # ==========================================================================
   prometheus:
-    image: prom/prometheus:v3.1.0@sha256:6559acbd5d770b15bb3c954629ce190ac3cbbdb2b7f1c30f0385c4e05104e218
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -214,7 +214,7 @@ services:
   # Locally, services can push directly to Loki or we can add promtail later.
   # ==========================================================================
   loki:
-    image: grafana/loki:3.4.2@sha256:58a6c186ce78ba04d58bfe2a927eff296ba733a430df09645d56cdc158f3ba08
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
     ports:
       - "127.0.0.1:3100:3100"
     volumes:
