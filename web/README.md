@@ -8,7 +8,7 @@ backend gRPC services. The UI never speaks gRPC and holds no service addresses.
 
 - **Vite 5** + **React 18** + **TypeScript** (strict)
 - **Tailwind CSS 3** — design system in `tailwind.config.js` + `src/index.css`
-- **react-router-dom 6** — routing + protected routes
+- **react-router-dom 7** — routing + protected routes
 - **@tanstack/react-query 5** — server state, caching, dedup
 - **axios** — HTTP client with bearer-token attach + global 401 handling
 - **recharts** — run-metric charts
