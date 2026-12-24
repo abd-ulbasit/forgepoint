@@ -10,6 +10,13 @@
 // React Query is configured with conservative defaults: no refetch-on-focus
 // (avoids surprise reloads), one retry, and a 15s stale time so navigating back
 // to a list doesn't refetch instantly.
+//
+// useTransitions={false}: React Router 7 wraps every navigation in
+// React.startTransition by default, so it renders AFTER ordinary state updates.
+// Logout does both (clear the session, then navigate to /login): with the
+// default, ProtectedRoute re-rendered first, still on the old page, and sent the
+// user to /login?from=<that page>, so the next person to sign in landed there.
+// Turning it off keeps the order this app was written for (React Router 6).
 
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -41,7 +48,7 @@ const queryClient = new QueryClient({
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
+      <BrowserRouter useTransitions={false}>
         <AuthProvider>
           <ToastProvider>
             <App />

@@ -111,8 +111,10 @@ a commit.
 
 **1. CI bumps the tag in Git (the plan; NOT implemented yet).**
 After build → scan → sign → push, CI would rewrite the image tag in Git and push.
-Today the Security workflow stops at push + sign, and the tag is edited by hand
-in a reviewed PR. The intended flow:
+Today the Security workflow stops at push + sign, and only for `v*` tags, and the
+tag is edited by hand in a reviewed PR. The flow below also needs `main` builds,
+which are off: the `publish` output of the `matrix` job in
+`.github/workflows/security.yml` turns them on. The intended flow:
 
 ```
 service code change

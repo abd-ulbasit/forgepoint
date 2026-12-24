@@ -69,9 +69,9 @@
 #      isolation is enforced at build time, not just by convention).
 #
 # -----------------------------------------------------------------------------
-# WHY golang:1.26.10-alpine (AN EXACT PATCH RELEASE)
+# WHY golang:1.26.12-alpine (AN EXACT PATCH RELEASE)
 # -----------------------------------------------------------------------------
-# go.work and every go.mod declare `go 1.26.10`. The image sets
+# go.work and every go.mod declare `go 1.26.12`. The image sets
 # GOTOOLCHAIN=local, so the Go toolchain refuses to build modules whose go
 # directive is NEWER than the toolchain: an older image errors out instead of
 # compiling a binary on an unpatched standard library. The patch level matters
@@ -109,8 +109,8 @@
 # reproducible builds: the same Dockerfile resolves to the identical bytes today
 # and a year from now. These are multi-arch index digests, so the build works on
 # amd64 and arm64 hosts alike. Refresh with:
-#   docker buildx imagetools inspect golang:1.26.10-alpine
-FROM golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS builder
+#   docker buildx imagetools inspect golang:1.26.12-alpine
+FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 # git: some Go tooling/VCS stamping needs it. ca-certificates: for module fetches
 # over HTTPS. We disable VCS stamping at build time anyway (-buildvcs=false) so

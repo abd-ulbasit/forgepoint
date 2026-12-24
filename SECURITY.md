@@ -42,10 +42,9 @@ them) and evaluates the Terraform with `terraform.tfvars.example` (`tf-vars`),
 because Trivy does not read `*.example` files on its own.
 
 Known and deliberately out of scope of the gates above: the build toolchain in
-`web/` (vite, esbuild) carries dev-server advisories, and `react-router` 6.x
-carries two MODERATE advisories whose only fix is the 7.x major. Neither ships in
-the production bundle; the `npm audit` gate is scoped to production dependencies
-for that reason, and Dependabot proposes the majors as reviewable PRs.
+`web/` (vite, esbuild) carries dev-server advisories. It does not ship in the
+production bundle; the `npm audit` gate is scoped to production dependencies for
+that reason, and Dependabot proposes the majors as reviewable PRs.
 
 ### Secrets in history
 
@@ -129,7 +128,8 @@ all 15 modules on the reachable subset. These were first left to Dependabot PR
 #17, but #17 cleared neither gate. It stopped short on `x/net`, `x/crypto`,
 `klauspost/compress` and `moby/go-archive`, and it did not touch `cli/`,
 `gen/go` or `services/bff`. This branch bumps them instead, to the lowest
-release that clears every advisory, so #17 is superseded:
+release that clears every advisory, so #17 is superseded. "Now" is the version
+this step set; the 2026-12-24 table below moves several of them again:
 
 | Package | Advisories | Fixed in | Now |
 |---|---|---|---|
@@ -150,12 +150,33 @@ Also fixed on this branch rather than left to Dependabot:
 - the web findings: `axios` 1.20.0 and `follow-redirects` 1.16.1 (#10 only
   reached axios 1.19.0, still vulnerable);
 - the standard-library finding govulncheck reported in every module,
-  GO-2026-6809 (`crypto/x509`, Go 1.26.9). Go is pinned to **1.26.10** in
-  `go.work`, every `go.mod`, `GO_VERSION` in both workflows and the
-  `golang:1.26.10-alpine` builder digest in every Dockerfile. With
+  GO-2026-6809 (`crypto/x509`, Go 1.26.9). Go is pinned to an exact patch
+  release (1.26.10 then, 1.26.12 since 2026-12-24) in `go.work`, every
+  `go.mod`, `GO_VERSION` in both workflows and the
+  `golang:<version>-alpine` builder digest in every Dockerfile. With
   `GOTOOLCHAIN=local` (setup-go and the golang image both set it) an older
   toolchain now refuses to build instead of silently compiling on an unpatched
   standard library.
+
+**Advisories published since (2026-12-24):** two months without a bump put both
+gates and the web audit back in the red on new advisories. Each package moves to
+the lowest release that clears every advisory the scanners report for it:
+
+| Package | Advisories | Fixed in | Now |
+|---|---|---|---|
+| Go standard library | GO-2026-6859 (1.26.11), GO-2026-7037, -7039, -7049, -7051, -7052 | 1.26.12 | 1.26.12 |
+| `golang.org/x/net` | GO-2026-7051 (CVE-2026-97044), GO-2026-7052, CVE-2026-78661 | 0.64.0 | 0.64.0 |
+| `go.opentelemetry.io/otel` | GO-2026-6975 | 1.47.0 | 1.47.0, with the rest of the otel v1 set |
+| `go.opentelemetry.io/otel/sdk`, `.../trace` | GO-2026-6974 | 1.47.0 | 1.47.0 |
+| `github.com/klauspost/compress` | GO-2026-6865 (CVE-2026-116591) | 1.20.2 | 1.20.2 |
+| `axios` | CVE-2026-139876 (HIGH, 1.21.0), CVE-2026-144616 | 1.22.0 | 1.22.0 |
+| `follow-redirects` | CVE-2026-116689 (HIGH) | 1.16.2 | 1.16.3, what axios resolves to |
+| `react-router`, `react-router-dom` | CVE-2026-139998 (HIGH), CVE-2026-139997, CVE-2026-53666, CVE-2026-53668, CVE-2026-53669 | 7.18.3 | 7.18.5 |
+
+`react-router` changes major version because 6.x has no fix for CVE-2026-139998.
+7.18.3 is not enough: CVE-2026-139995 and CVE-2026-139996 (both HIGH) affect 7.x
+up to 7.18.4. `web/src/main.tsx` sets `useTransitions={false}` on the router;
+the comment there explains the logout redirect that breaks without it.
 
 **Known defect, not a scanner finding:** `postgres-backup-cronjob.yaml` cannot
 succeed as written. It runs as uid 999 but `apk add`s packages and writes `mc`
@@ -188,16 +209,23 @@ that nothing reaches the registry unscanned:
    the repo root context (distroless runtime, no shell, no package manager) into
    a local tarball, scans **that tarball** with Trivy (HIGH/CRITICAL fail), and
    generates a CycloneDX SBOM of it with Syft. It never pushes.
-2. **`publish`** (pushes to `main` and `v*` tags only; the only job with
+2. **`publish`** (pushed `v*` tags only; the only job with
    `packages: write` and `id-token: write`): refuses a `v*` tag whose commit is
    not on `main`, checks the tarball's config digest against the one that was
    scanned, pushes it, checks the registry's manifest still points at that
    config, then signs the image **by digest** with `cosign` in keyless mode and
    attaches the SBOM as a signed CycloneDX attestation.
 
-Pull requests build and scan but never push or sign. Every published image,
-`main` builds included, is signed, so the cluster can require a signature on
-any image from this repository.
+Pull requests and `main` build, scan and make the SBOM, but never push or sign.
+Only a release does, because an image in GHCR and an entry in the public Rekor
+log are there for everyone, and a Rekor entry can never be deleted. Every
+published image is signed, so the cluster can require a signature on any image
+from this repository.
+
+One condition decides this: the `publish` output of the `matrix` job in
+[`security.yml`](.github/workflows/security.yml). To publish and sign `main`
+builds as well, change that line as the comment above it shows. Nothing else has
+to change: the signature policy and the command below already accept `main`.
 
 Keyless means there is no long-lived signing key to leak: cosign exchanges the
 workflow's GitHub OIDC token for a short-lived Fulcio certificate, and the
@@ -214,7 +242,8 @@ cosign verify \
   ghcr.io/abd-ulbasit/forgepoint/<service>@<digest>
 ```
 
-Use `@refs/tags/v.*$` instead to accept release builds only.
+Use `@refs/tags/v.*$` instead to accept release builds only, which is all that
+is published today.
 
 ## Keeping it that way
 

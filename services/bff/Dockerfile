@@ -34,11 +34,11 @@
 # Stage 1: builder — full Go toolchain, compiles the static binary.
 # ----------------------------------------------------------------------------
 # Pinned by multi-arch index DIGEST (not a floating tag) for hermetic, reproducible
-# builds across amd64/arm64. The builder is 1.26.10 to match the `go 1.26.10`
+# builds across amd64/arm64. The builder is 1.26.12 to match the `go 1.26.12`
 # directive in go.work and every go.mod (with GOTOOLCHAIN=local an older
 # toolchain refuses to build them; 1.26.9 carried GO-2026-6809 in crypto/x509).
-# Refresh with: docker buildx imagetools inspect golang:1.26.10-alpine
-FROM golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS builder
+# Refresh with: docker buildx imagetools inspect golang:1.26.12-alpine
+FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 # git: VCS stamping/tooling. ca-certificates: HTTPS module fetches. We pass
 # -buildvcs=false below so the .git dir need not be in the context.
