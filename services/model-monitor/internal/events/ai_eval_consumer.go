@@ -92,6 +92,7 @@ type aiCompletionServed struct {
 	CostMicroUSD int64  `json:"costMicroUsd"`
 	CacheHit     bool   `json:"cacheHit"`
 	LatencyMs    int64  `json:"latencyMs"`
+	Partial      bool   `json:"partial,omitempty"` // the answer was cut short (client left / provider died)
 	PromptText   string `json:"promptText,omitempty"`
 	ResponseText string `json:"responseText,omitempty"`
 }
@@ -209,6 +210,13 @@ func (c *AIEvalConsumer) handle(ctx context.Context, env natsutil.EventEnvelope)
 		c.log.DebugContext(ctx, "AiCompletionServed team != monitor owner team — skip (same-name across tenants)",
 			slog.String("event.id", env.ID), slog.String("model", model),
 			slog.String("event_team", ev.Team), slog.String("owner_team", binding.OwnerTeam))
+		return nil
+	}
+
+	// CUT SHORT: half an answer says nothing about the model's quality, so it is not
+	// judged and takes no place in the sample. The gateway sends it without text, so even
+	// a monitor that does not know this field only records it UNSCORED.
+	if ev.Partial {
 		return nil
 	}
 

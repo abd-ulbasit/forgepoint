@@ -6,7 +6,7 @@
 // ============================================================================
 //
 // GetUsage used to report a correct TOTAL but prompt=0/completion=0. The only per-team
-// counter was the BudgetStore, whose Deduct takes a single `tokens int64` (the total)
+// counter was the BudgetStore, which is charged a single `int64` (the total)
 // — it never saw the prompt/completion SPLIT, so the breakdown was always zero. The
 // budget bucket is the right shape for a REFILLING rate cap; it is the WRONG shape for
 // an accurate cumulative breakdown. This accumulator is the fix: a MONOTONIC per-team

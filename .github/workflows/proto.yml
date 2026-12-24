@@ -116,8 +116,8 @@ jobs:
           setup_only: true
 
       # Resolve the baseline as a buf git input:
-      #   PR   → ../.git#branch=<base>,subdir=proto  (what merging would change)
-      #   push → ../.git#ref=HEAD^,subdir=proto      (what this push changed)
+      #   PR   → ../.git#ref=refs/remotes/origin/<base>,subdir=proto  (what merging would change)
+      #   push → ../.git#ref=HEAD^,subdir=proto                       (what this push changed)
       #
       # The path is `../.git`, not `.git`: the buf module lives in proto/ so the
       # `buf breaking` step runs with working-directory: proto, and buf resolves
@@ -135,7 +135,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           if [ "${EVENT}" = "pull_request" ]; then
-            echo "against=../.git#branch=${BASE_REF},subdir=proto" >> "$GITHUB_OUTPUT"
+            # checkout leaves a detached HEAD and no local branch, so name the
+            # remote-tracking ref: `branch=main` finds nothing to clone.
+            echo "against=../.git#ref=refs/remotes/origin/${BASE_REF},subdir=proto" >> "$GITHUB_OUTPUT"
           elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
             echo "against=../.git#ref=HEAD^,subdir=proto" >> "$GITHUB_OUTPUT"
           else

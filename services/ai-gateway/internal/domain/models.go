@@ -104,9 +104,12 @@ type ChatRequest struct {
 	Model string
 	// Messages is the conversation so far (system/user/assistant turns).
 	Messages []Message
-	// Temperature / MaxTokens are optional sampling controls (0 = provider default).
+	// Temperature is an optional sampling control (0 = provider default).
 	Temperature float32
-	MaxTokens   int32
+	// MaxTokens is the output limit. A caller may leave it 0; the service then fills in
+	// the configured default, and lowers it when the team's budget has less left. A
+	// provider always receives a positive value and must enforce it.
+	MaxTokens int32
 	// Provider, when set, PINS a specific backend (the caller opts out of failover
 	// routing). Unspecified = route through the configured default order with failover.
 	Provider ProviderKind
@@ -131,7 +134,9 @@ type TokenUsage struct {
 //
 // STREAM SHAPE (the contract every Provider MUST honor):
 //   - Zero or more NON-terminal deltas: Done=false, Text carries incremental
-//     tokens, Usage is nil, FinishReason is Unspecified.
+//     tokens, FinishReason is Unspecified. Usage is normally empty; a provider that
+//     already knows a count (Anthropic sends the prompt count first) may set it, and
+//     it is then used if the stream never reaches its terminal delta.
 //   - EXACTLY ONE terminal delta LAST: Done=true, Usage is the final accounting,
 //     FinishReason explains why it stopped. Text on the terminal frame is empty
 //     (the content already streamed). The channel is then closed.

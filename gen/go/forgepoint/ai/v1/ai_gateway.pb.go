@@ -400,9 +400,11 @@ type ChatCompletionRequest struct {
 	// it to a provider; empty = the configured default.
 	Model    string         `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
 	Messages []*ChatMessage `protobuf:"bytes,2,rep,name=messages,proto3" json:"messages,omitempty"`
-	// Sampling controls (optional; provider defaults apply when unset).
+	// Sampling temperature (optional; the provider default applies when unset).
 	Temperature float32 `protobuf:"fixed32,3,opt,name=temperature,proto3" json:"temperature,omitempty"`
-	MaxTokens   int32   `protobuf:"varint,4,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
+	// Output limit. Unset = the gateway's configured default. The gateway may lower it
+	// to what is left of the team's token budget (finish_reason is then LENGTH).
+	MaxTokens int32 `protobuf:"varint,4,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
 	// When true the server streams deltas; when false it returns one final message.
 	// (The gRPC method is always server-streaming; non-streaming clients just read
 	// the single terminal frame.)

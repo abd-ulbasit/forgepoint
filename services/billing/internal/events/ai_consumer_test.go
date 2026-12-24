@@ -44,6 +44,7 @@ type aiServedPayload struct {
 	CostMicroUSD int64  `json:"costMicroUsd"`
 	CacheHit     bool   `json:"cacheHit"`
 	LatencyMs    int64  `json:"latencyMs"`
+	Partial      bool   `json:"partial,omitempty"`
 }
 
 // TestAIConsumer_MetersTokens publishes one served completion with total_tokens > 0
@@ -86,6 +87,34 @@ func TestAIConsumer_MetersTokens(t *testing.T) {
 	}
 	if got.input.SourceRequestID != "ai-req-1" {
 		t.Errorf("source_request_id = %q, want ai-req-1", got.input.SourceRequestID)
+	}
+}
+
+// TestAIConsumer_PartialAnswerIsMetered proves an answer that was cut short is metered for
+// the tokens the gateway reports, and that the extra "partial" field does not upset the
+// decoder.
+func TestAIConsumer_PartialAnswerIsMetered(t *testing.T) {
+	testutil.SkipIfNoDocker(t)
+	js := newJetStream(t)
+	mustCreateStream(t, js, events.StreamAI, "fp.ai.>")
+	mustCreateStream(t, js, "DLQ", "fp.dlq.>")
+
+	svc := newFakeBilling()
+	consumer := events.NewAIConsumer(js, svc, natsutil.NewMemoryProcessedStore(), events.SubConfig{})
+	t.Cleanup(consumer.Close)
+	if err := consumer.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	pub := natsutil.NewPublisher(js, "ai-gateway")
+	if err := pub.Publish(context.Background(), events.SubjectAICompletionServed, aiServedPayload{
+		RequestID: "ai-cut", Team: "acme", Model: "smollm2", Provider: "ollama",
+		PromptTokens: 1, OutputTokens: 399, TotalTokens: 400, Partial: true,
+	}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	got := waitRecord(t, svc.calls)
+	if got.team != "acme" || got.input.Quantity != 400 || got.input.IdempotencyKey != "ai-cut:ai-tokens" {
+		t.Errorf("metered %+v for %q, want 400 tokens for acme", got.input, got.team)
 	}
 }
 

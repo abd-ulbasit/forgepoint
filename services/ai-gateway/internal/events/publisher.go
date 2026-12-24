@@ -73,6 +73,11 @@ type completionServedPayload struct {
 	CacheHit     bool   `json:"cacheHit"`
 	LatencyMs    int64  `json:"latencyMs"`
 
+	// partial marks an answer that was cut short; the counts then cover what was
+	// delivered and may be estimates. `omitempty`: a full answer's event is unchanged,
+	// and a consumer that does not know the field ignores it.
+	Partial bool `json:"partial,omitempty"`
+
 	// promptText / responseText are the raw turn content for the model-monitor
 	// LLM-as-judge (M7/L4). PII DISCIPLINE: `omitempty` so when the gateway runs with
 	// FP_AI_EVAL_INCLUDE_TEXT off (the default) these are absent from the wire entirely
@@ -108,6 +113,7 @@ func (p *Publisher) PublishCompletionServed(ctx context.Context, ev domain.Compl
 		CostMicroUSD: ev.CostMicroUSD,
 		CacheHit:     ev.CacheHit,
 		LatencyMs:    ev.LatencyMs,
+		Partial:      ev.Partial,
 		// Empty unless the service populated them (EvalIncludeText on); omitempty keeps
 		// the wire identical to the pre-L4 shape when off.
 		PromptText:   ev.PromptText,

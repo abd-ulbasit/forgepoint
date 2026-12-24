@@ -1,31 +1,29 @@
 // redis_budget_test.go — UNIT tests for the budget store's PURE branches.
 //
-// The Redis-backed Lua path needs a real Redis (integration territory — excluded
-// here; the single-node cluster is RAM-tight). These tests cover the logic that runs WITHOUT
-// Redis: the UNLIMITED (budget=0) short-circuits and the refill-rate derivation.
-// They prove the unlimited contract (never block, report budget 0) and that the
-// constructor's window math is correct, with no external dependency.
+// These run WITHOUT Redis: the UNLIMITED (budget=0) short-circuits and the refill-rate
+// derivation. The Lua scripts are tested against a real Redis in reserve_test.go, and
+// the budget as a team sees it in gateway_budget_test.go.
 package budget
 
 import (
 	"context"
 	"testing"
+
+	"github.com/abd-ulbasit/forgepoint/services/ai-gateway/internal/domain"
 )
 
 func TestUnlimitedBudgetNeverBlocks(t *testing.T) {
 	t.Parallel()
-	// Budget 0 = unlimited: Check/Deduct/Usage all short-circuit BEFORE touching Redis
+	// Budget 0 = unlimited: Reserve/Settle/Usage all short-circuit BEFORE touching Redis
 	// (rdb is nil here, which would panic if any path dialed it — proving they don't).
 	b := NewRedisBudget(nil, Config{Budget: 0})
 
-	allowed, remaining, err := b.Check(context.Background(), "team-a")
-	if err != nil || !allowed {
-		t.Fatalf("unlimited Check = (%v, %d, %v), want (true, _, nil)", allowed, remaining, err)
+	r, ok, err := b.Reserve(context.Background(), "team-a", 10, 500)
+	if err != nil || !ok || r.MaxOutput != 500 || r.ID != "" {
+		t.Fatalf("unlimited Reserve = (%+v, %v, %v), want 500 output, no hold", r, ok, err)
 	}
-
-	rem, err := b.Deduct(context.Background(), "team-a", 12345)
-	if err != nil || rem != 0 {
-		t.Fatalf("unlimited Deduct = (%d, %v), want (0, nil)", rem, err)
+	if err := b.Settle(context.Background(), r, 12345); err != nil {
+		t.Fatalf("unlimited Settle: %v", err)
 	}
 
 	consumed, budget, err := b.Usage(context.Background(), "team-a")
@@ -48,12 +46,11 @@ func TestRefillRateDerivedFromWindow(t *testing.T) {
 	}
 }
 
-func TestDeductZeroTokensIsNoop(t *testing.T) {
+func TestReleaseWithoutHoldIsNoop(t *testing.T) {
 	t.Parallel()
-	// Deducting 0 tokens on a LIMITED budget must not touch Redis (rdb nil → no panic).
+	// No reservation, so nothing to settle: Redis is not touched (rdb nil → no panic).
 	b := NewRedisBudget(nil, Config{Budget: 1000, WindowSeconds: 3600})
-	rem, err := b.Deduct(context.Background(), "team-a", 0)
-	if err != nil || rem != 0 {
-		t.Fatalf("Deduct(0) = (%d, %v), want (0, nil)", rem, err)
+	if err := b.Settle(context.Background(), domain.Reservation{Team: "team-a"}, 0); err != nil {
+		t.Fatalf("Settle(0) without a hold: %v", err)
 	}
 }

@@ -3,7 +3,7 @@
 // These prove the four cache-correctness behaviors the task calls out, with FAKE
 // embedder + cache (no Redis, no HTTP), so they are fast and -race clean:
 //   - near-dup HIT: a prompt whose embedding clears the threshold replays the stored
-//     answer WITHOUT calling any provider and WITHOUT deducting tokens;
+//     answer WITHOUT calling any provider and WITHOUT charging tokens;
 //   - different-prompt MISS: an embedding below threshold serves via the provider;
 //   - embedder-error FAIL-OPEN: an Embed error serves normally (cache never blocks);
 //   - store-on-MISS: a served completion is written to the cache for next time.
@@ -103,10 +103,10 @@ func userReq(content string) ChatRequest {
 
 // --- tests ------------------------------------------------------------------
 
-func TestCache_NearDuplicateHitSkipsProviderAndDeduct(t *testing.T) {
+func TestCache_NearDuplicateHitSkipsProviderAndCharge(t *testing.T) {
 	t.Parallel()
 	// Two prompts map to IDENTICAL vectors → cosine 1.0 ≥ 0.95 threshold → HIT. The
-	// provider must NOT be called and the budget must NOT be deducted (a hit costs zero
+	// provider must NOT be called and the budget must NOT be charged (a hit costs zero
 	// tokens). The client must receive the STORED response text.
 	vec := []float32{1, 0, 0}
 	emb := &fakeEmbedder{vectors: map[string][]float32{
@@ -139,8 +139,8 @@ func TestCache_NearDuplicateHitSkipsProviderAndDeduct(t *testing.T) {
 	if prov.calls != 0 {
 		t.Fatalf("provider must NOT be called on a cache hit, calls = %d", prov.calls)
 	}
-	if bud.deductCalls != 0 {
-		t.Fatalf("budget must NOT be deducted on a cache hit, deductCalls = %d", bud.deductCalls)
+	if len(bud.settled) != 1 || bud.settled[0] != 0 {
+		t.Fatalf("a cache hit must release its reservation, settled = %v, want [0]", bud.settled)
 	}
 	if join(got) != "Paris." {
 		t.Fatalf("client should receive the cached response, got %q", join(got))
