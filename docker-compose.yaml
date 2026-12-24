@@ -168,7 +168,7 @@ services:
   # Default login: admin / admin
   # ==========================================================================
   grafana:
-    image: grafana/grafana:11.5.1@sha256:5781759b3d27734d4d548fcbaf60b1180dbf4290e708f01f292faa6ae764c5e6
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     ports:
       - "127.0.0.1:3000:3000" # UI — localhost only; not exposed to LAN
     environment:
