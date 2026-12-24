@@ -81,7 +81,7 @@ env:
   # builder image in services/*/Dockerfile. govulncheck reports standard-library
   # vulnerabilities against THIS toolchain, so a bare "1.26" made the result
   # depend on whichever 1.26.x the runner had cached.
-  GO_VERSION: "1.26.10"
+  GO_VERSION: "1.26.12"
   REGISTRY: ghcr.io
   # Every image is ghcr.io/<owner>/<repo>/<service>, the name the Helm charts,
   # Rollouts and the Kyverno allowlist use (ghcr.io/abd-ulbasit/forgepoint/auth).
