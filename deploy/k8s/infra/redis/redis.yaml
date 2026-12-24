@@ -103,7 +103,7 @@ spec:
         - name: redis
           # Tag for humans, digest for the kubelet: Docker Hub tags (even version tags)
           # can be re-pushed, so the digest is what pins the bytes. Bump both together.
-          image: redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
+          image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
           args: ["redis-server", "/etc/redis/redis.conf"]
           ports:
             - name: redis

@@ -111,7 +111,7 @@ spec:
         - name: nats
           # Tag for humans, digest for the kubelet: Docker Hub tags (even version tags)
           # can be re-pushed, so the digest is what pins the bytes. Bump both together.
-          image: nats:2.11.17@sha256:c991221cdddd53a24893cd18a90faf7a42396108496aed076bb982a349e76484
+          image: nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
           args: ["-c", "/etc/nats/nats.conf"]
           ports:
             - name: client
