@@ -2,8 +2,8 @@
 # verify-image-signatures — admission-time check of the cosign signatures CI makes
 # =============================================================================
 #
-# The Security workflow's `publish` job signs every image it pushes (main and
-# v* tags) with cosign KEYLESS: the signature is bound to the workflow's GitHub
+# The Security workflow's `publish` job signs every image it pushes (v* tags
+# only) with cosign KEYLESS: the signature is bound to the workflow's GitHub
 # OIDC identity through a short-lived Fulcio certificate and logged in Rekor.
 # Until this policy existed nothing in the cluster checked that signature, so
 # signing stopped no attack at all: anyone able to push to the GHCR path, or to
@@ -15,7 +15,9 @@
 #             or ...@refs/tags/v<anything>
 # i.e. "signed by THIS repo's Security workflow, running on main or a release
 # tag". A fork, another repo, another workflow file, or a PR run cannot produce
-# a certificate with that subject.
+# a certificate with that subject. Only v* tags publish and sign today. main
+# stays accepted here so that turning main builds on is one change, the
+# `publish` output in security.yml, and not two.
 #
 # AUDIT FIRST, like every policy in base/ (the enforce overlay flips it).
 #   - mutateDigest: false. Kyverno would otherwise rewrite tags to digests, a
@@ -25,7 +27,7 @@
 #     (Chart.appVersion). Flip both when CI pins digests in Git.
 #   - No forgepoint image had ever been published when this policy was added
 #     (the image job never ran on main), so the first signed images arrive
-#     with the next push to main or release tag. Until then every fp-* pod
+#     with the next release tag. Until then every fp-* pod
 #     shows up as an audit failure, which is accurate.
 #
 # Kyverno needs network access to ghcr.io (signature) and rekor.sigstore.dev

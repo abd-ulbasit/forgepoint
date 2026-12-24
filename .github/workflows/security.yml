@@ -21,11 +21,11 @@
 #     gates HIGH/CRITICAL.
 #   - Syft SBOM (CycloneDX): the bill of materials — required for provenance,
 #     consumed by downstream policy (e.g. "no GPL", "no log4j") and audits.
-#   - cosign keyless: signs every published image (main and v* tags) using a
+#   - cosign keyless: signs every published image (v* tags only) using a
 #     short-lived Sigstore cert tied to this workflow's OIDC identity — NO
 #     long-lived private key to leak. The signature + Rekor transparency-log
 #     entry let anyone (and the Kyverno verifyImages policy) verify the image
-#     came from THIS repo's Security workflow on main or a release tag.
+#     came from THIS repo's Security workflow on a release tag.
 #
 # STRUCTURE — onboarding a service costs nothing here:
 #   Both matrices are RESOLVED FROM THE REPO by the `matrix` job below —
@@ -59,8 +59,8 @@ on:
     - cron: "17 4 * * 1"
 
 # SECURITY: least privilege at the TOP. The default for every job is read-only.
-# Exactly one job elevates: `publish`, which runs only for pushes to main or a
-# v* tag (never for pull_request or workflow_dispatch), adds packages:write
+# Exactly one job elevates: `publish`, which runs only when a v* tag is pushed
+# (never for main, pull_request or workflow_dispatch), adds packages:write
 # (push to GHCR) and id-token:write (Sigstore OIDC for keyless cosign). The
 # `image` job, which builds pull-request code, keeps contents:read.
 permissions:
@@ -70,7 +70,7 @@ permissions:
 # group and cancels it when another run queues, whatever cancel-in-progress
 # says. Without the event, the weekly schedule run (ref = main) could queue
 # behind an in-progress push run and cancel a pending push run, so that commit
-# would never be published or signed. Schedule and dispatch runs now queue in
+# would never be built or scanned. Schedule and dispatch runs now queue in
 # their own groups and never displace a push.
 concurrency:
   group: security-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -103,12 +103,23 @@ jobs:
   #   modules  — every `use` entry in go.work (the same list ci.yml matrixes on)
   #   services — every services/<name>/ that has a Dockerfile
   # Adding a service now requires nothing here at all.
+  #
+  # It also holds THE ONE CONDITION that decides whether a run publishes images:
+  # the `publish` output. The hand-off steps in `image` and the whole `publish`
+  # job read it. Today only a pushed v* tag publishes. Pull requests and main run
+  # every check (build, scan, SBOM) and stop there, because a push to GHCR and a
+  # Rekor entry are public, and the Rekor entry can never be deleted.
+  # To publish main builds as well, change that one line to:
+  #   publish: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+  # It is computed from the event itself, not by a step, so nothing in the
+  # checked-out code can change it.
   matrix:
     name: resolve matrix
     runs-on: ubuntu-latest
     outputs:
       modules: ${{ steps.set.outputs.modules }}
       services: ${{ steps.set.outputs.services }}
+      publish: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -330,7 +341,7 @@ jobs:
   # 3. image — build → Trivy image scan → SBOM, per service. NEVER pushes.
   # ===========================================================================
   # ORDER OF OPERATIONS (the point of splitting this from `publish`):
-  #   build to a local tarball → scan that tarball → SBOM it → (main/tags only)
+  #   build to a local tarball → scan that tarball → SBOM it → (v* tags only)
   #   hand the SAME tarball to `publish`. Nothing reaches the registry unless
   #   the scan of those exact bytes passed. The old single job pushed on every
   #   push event BEFORE Trivy ran, and scanned the first mutable tag (:main)
@@ -430,10 +441,10 @@ jobs:
           if-no-files-found: error
 
       # Hand the scanned tarball (and its config digest = image ID) to
-      # `publish`. Only on events that publish, so PR runs do not store
+      # `publish`. Only on runs that publish, so PR and main runs do not store
       # 12 images. One-day retention: this is a hand-off, not an archive.
       - name: Record scanned image ID
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: needs.matrix.outputs.publish == 'true'
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
         run: |
@@ -444,7 +455,7 @@ jobs:
           printf '%s\n' "${IMAGE_ID}" > "${RUNNER_TEMP}/publish/scanned-imageid.txt"
 
       - name: Upload scanned image for publish
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: needs.matrix.outputs.publish == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: image-${{ matrix.service }}
@@ -453,20 +464,21 @@ jobs:
           retention-days: 1
 
   # ===========================================================================
-  # 4. publish — push the SCANNED image, then sign it. main and v* tags only.
+  # 4. publish: push the SCANNED image, then sign it. v* tags only.
   # ===========================================================================
   # Runs only after `image` passed for every service (a matrix `needs` waits
-  # for all legs), only for pushes to main or a v* tag, and only here do the
-  # write permissions exist:
+  # for all legs), only when the `publish` output of `matrix` is true (a pushed
+  # v* tag; see there for how to add main), and only here do the write
+  # permissions exist:
   #   packages:write — push to GHCR with GITHUB_TOKEN
   #   id-token:write — Sigstore keyless signing (a short-lived Fulcio cert bound
   #                    to this workflow's OIDC identity; no long-lived key)
-  # pull_request and workflow_dispatch runs never reach this job.
+  # main, pull_request and workflow_dispatch runs never reach this job.
   publish:
     name: publish (${{ matrix.service }})
     runs-on: ubuntu-latest
     needs: [matrix, image]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: needs.matrix.outputs.publish == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -536,8 +548,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Push every tag metadata-action put on the image (main or the semver,
-      # plus sha-<40>), then ask the REGISTRY for the manifest digest of the
+      # Push every tag metadata-action put on the image (the semver, plus
+      # sha-<40>), then ask the REGISTRY for the manifest digest of the
       # sha-<40> tag and check that manifest's config is the scanned image.
       - name: Push
         id: push
@@ -562,9 +574,10 @@ jobs:
 
       # Keyless sign the image BY DIGEST: cosign exchanges this job's GitHub
       # OIDC token for a short-lived Fulcio cert, and the signature + cert land
-      # in the public Rekor log. Every published image is signed, main builds
-      # included, so the cluster can require a signature on ANY image from this
-      # repository (deploy/policies/base/50-verify-images.yaml). Verify with:
+      # in the public Rekor log. Every published image is signed, so the cluster
+      # can require a signature on ANY image from this repository
+      # (deploy/policies/base/50-verify-images.yaml). The pattern below also
+      # accepts main, which signs nothing while only v* tags publish. Verify with:
       #   cosign verify \
       #     --certificate-identity-regexp '^https://github\.com/abd-ulbasit/forgepoint/\.github/workflows/security\.yml@refs/(heads/main|tags/v.*)$' \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \

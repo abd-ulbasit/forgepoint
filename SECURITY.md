@@ -209,16 +209,23 @@ that nothing reaches the registry unscanned:
    the repo root context (distroless runtime, no shell, no package manager) into
    a local tarball, scans **that tarball** with Trivy (HIGH/CRITICAL fail), and
    generates a CycloneDX SBOM of it with Syft. It never pushes.
-2. **`publish`** (pushes to `main` and `v*` tags only; the only job with
+2. **`publish`** (pushed `v*` tags only; the only job with
    `packages: write` and `id-token: write`): refuses a `v*` tag whose commit is
    not on `main`, checks the tarball's config digest against the one that was
    scanned, pushes it, checks the registry's manifest still points at that
    config, then signs the image **by digest** with `cosign` in keyless mode and
    attaches the SBOM as a signed CycloneDX attestation.
 
-Pull requests build and scan but never push or sign. Every published image,
-`main` builds included, is signed, so the cluster can require a signature on
-any image from this repository.
+Pull requests and `main` build, scan and make the SBOM, but never push or sign.
+Only a release does, because an image in GHCR and an entry in the public Rekor
+log are there for everyone, and a Rekor entry can never be deleted. Every
+published image is signed, so the cluster can require a signature on any image
+from this repository.
+
+One condition decides this: the `publish` output of the `matrix` job in
+[`security.yml`](.github/workflows/security.yml). To publish and sign `main`
+builds as well, change that line as the comment above it shows. Nothing else has
+to change: the signature policy and the command below already accept `main`.
 
 Keyless means there is no long-lived signing key to leak: cosign exchanges the
 workflow's GitHub OIDC token for a short-lived Fulcio certificate, and the
@@ -235,7 +242,8 @@ cosign verify \
   ghcr.io/abd-ulbasit/forgepoint/<service>@<digest>
 ```
 
-Use `@refs/tags/v.*$` instead to accept release builds only.
+Use `@refs/tags/v.*$` instead to accept release builds only, which is all that
+is published today.
 
 ## Keeping it that way
 
