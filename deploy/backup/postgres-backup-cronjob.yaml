@@ -137,7 +137,7 @@ spec:
               # Use the same Postgres version as the server to avoid pg_dump
               # client/server version skew warnings. Pinned by tag AND digest (Docker
               # Hub tags can be re-pushed; the digest is what pins the bytes).
-              image: postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+              image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
               imagePullPolicy: IfNotPresent
 
               securityContext:
