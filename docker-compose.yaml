@@ -196,7 +196,7 @@ services:
   # Grafana queries Tempo to display trace waterfalls.
   # ==========================================================================
   tempo:
-    image: grafana/tempo:2.7.1@sha256:4443be217c396b065ee34845534199c36fdba4dc619cb96550e228d73fba6e69
+    image: grafana/tempo:3.1.2@sha256:9864b014568ad47fb5e8aab0a7b177c93fd4c0de73d80b2d7375a17cf0b0a731
     command: ["-config.file=/etc/tempo.yaml"]
     ports:
       - "${FP_BIND_ADDR:-127.0.0.1}:4317:4317" # OTLP gRPC (OpenTelemetry traces)
