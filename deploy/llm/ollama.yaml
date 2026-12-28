@@ -71,7 +71,7 @@ spec:
         - name: ollama
           # Tag for humans, digest for the kubelet: Docker Hub tags (even version tags)
           # can be re-pushed, so the digest is what pins the bytes. Bump both together.
-          image: ollama/ollama:0.30.10@sha256:bfc9c6d53cc6989aa5131a6fde6b162b2802d4d337657f3253b5f69579bddeee
+          image: ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
