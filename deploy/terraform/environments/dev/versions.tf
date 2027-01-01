@@ -31,7 +31,7 @@ terraform {
     # annotations) after the cluster exists. Configured in providers.tf.
     kubernetes = {
       source  = "hashicorp/kubernetes"
-      version = "~> 2.31"
+      version = "~> 3.6"
     }
   }
 }
