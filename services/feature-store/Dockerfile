@@ -181,7 +181,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # user (UID 65532). No shell, no package manager. Pinned by multi-arch index
 # digest for reproducibility; refresh with:
 #   docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 # OCI metadata — discoverable provenance for registries and scanners.
 LABEL org.opencontainers.image.source="https://github.com/abd-ulbasit/forgepoint" \
